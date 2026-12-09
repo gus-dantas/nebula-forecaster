@@ -1,0 +1,171 @@
+"""CLI entrypoint for Nebula Forecaster on Metaculus FutureEval tournaments."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+import os
+import sys
+from typing import Literal
+
+import dotenv
+from forecasting_tools import MetaculusClient, MonetaryCostManager
+
+from nebula_forecaster.bot import NebulaForecaster
+from nebula_forecaster.config import build_config, check_openrouter_balance
+
+dotenv.load_dotenv()
+logger = logging.getLogger(__name__)
+
+RunMode = Literal[
+    "tournament",
+    "minibench",
+    "fall",
+    "spring",
+    "test_questions",
+    "metaculus_cup",
+]
+
+
+def _check_required_env(dry_run: bool) -> None:
+    missing: list[str] = []
+    if not os.getenv("METACULUS_TOKEN"):
+        missing.append("METACULUS_TOKEN")
+    if not os.getenv("OPENROUTER_API_KEY"):
+        missing.append("OPENROUTER_API_KEY")
+    if missing:
+        raise SystemExit(
+            f"Missing required environment variable(s): {', '.join(missing)}. "
+            "Set them in your environment or GitHub Actions secrets."
+        )
+    if dry_run:
+        logger.info("DRY RUN mode enabled: forecasts will NOT be published to Metaculus.")
+
+
+async def _run(args: argparse.Namespace) -> int:
+    if args.check_balance:
+        bal = await check_openrouter_balance()
+        logger.info("OpenRouter key status: %s", bal)
+        return 0 if bal.get("status") == "ok" else 1
+
+    _check_required_env(dry_run=args.dry_run)
+    config = build_config(profile=args.profile, max_run_cost_usd=args.max_cost_usd)
+
+    bal = await check_openrouter_balance()
+    logger.info("OpenRouter credit balance check: %s", bal)
+    remaining = bal.get("limit_remaining")
+    if isinstance(remaining, (int, float)) and remaining < 0.50:
+        logger.error("OpenRouter limit_remaining ($%.2f) is below $0.50 safety floor; aborting.", remaining)
+        return 1
+
+    bot = NebulaForecaster(
+        config=config,
+        publish_reports_to_metaculus=not args.dry_run,
+        skip_previously_forecasted_questions=(args.mode != "test_questions"),
+    )
+    client = MetaculusClient()
+
+    reports = []
+    with MonetaryCostManager(config.max_run_cost_usd) as cost_manager:
+        if args.only_posts:
+            questions = [client.get_question_by_post_id(pid) for pid in args.only_posts]
+            bot.skip_previously_forecasted_questions = False
+            reports = await bot.forecast_questions(questions, return_exceptions=True)
+        elif args.mode == "tournament":
+            tournaments: list[int | str] = [
+                client.CURRENT_AI_COMPETITION_ID,
+                client.CURRENT_MINIBENCH_ID,
+            ]
+            for tid in tournaments:
+                logger.info("Checking tournament %s...", tid)
+                batch = await bot.forecast_on_tournament(tid, return_exceptions=True)
+                reports.extend(batch)
+        elif args.mode == "minibench":
+            reports = await bot.forecast_on_tournament(
+                client.CURRENT_MINIBENCH_ID, return_exceptions=True
+            )
+        elif args.mode == "fall":
+            reports = await bot.forecast_on_tournament("fall-futureeval-2026", return_exceptions=True)
+        elif args.mode == "spring":
+            reports = await bot.forecast_on_tournament(
+                "spring-futureeval-2027", return_exceptions=True
+            )
+        elif args.mode == "metaculus_cup":
+            bot.skip_previously_forecasted_questions = False
+            reports = await bot.forecast_on_tournament(
+                client.CURRENT_METACULUS_CUP_ID, return_exceptions=True
+            )
+        elif args.mode == "test_questions":
+            bot.skip_previously_forecasted_questions = False
+            questions = client.get_all_open_questions_from_tournament("bot-testing-area")
+            if args.limit:
+                questions = questions[: args.limit]
+            reports = await bot.forecast_questions(questions, return_exceptions=True)
+
+        logger.info(
+            "Run finished. Forecasted %d item(s). Tracked LLM cost: $%.4f / $%.2f cap.",
+            len(reports),
+            cost_manager.current_usage,
+            config.max_run_cost_usd,
+        )
+
+    bot.log_report_summary(reports)
+    failures = [r for r in reports if isinstance(r, BaseException)]
+    if failures and len(failures) == len(reports):
+        return 1
+    return 0
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Run Nebula Forecaster on Metaculus FutureEval")
+    parser.add_argument(
+        "--mode",
+        choices=["tournament", "minibench", "fall", "spring", "test_questions", "metaculus_cup"],
+        default="tournament",
+        help="Target competition mode (default: tournament = seasonal + minibench).",
+    )
+    parser.add_argument(
+        "--profile",
+        choices=["balanced", "eco", "frontier"],
+        default=os.getenv("NEBULA_PROFILE", "balanced"),
+        help="Model ensemble budget profile (default: balanced).",
+    )
+    parser.add_argument(
+        "--max-cost-usd",
+        type=float,
+        default=None,
+        help="Hard per-run USD cost cap via MonetaryCostManager.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Run research and forecasting without publishing predictions to Metaculus.",
+    )
+    parser.add_argument(
+        "--only-posts",
+        type=int,
+        nargs="+",
+        default=None,
+        help="Forecast only these specific Metaculus post IDs.",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Limit number of questions in test_questions mode.",
+    )
+    parser.add_argument(
+        "--check-balance",
+        action="store_true",
+        help="Only check OpenRouter API credit remaining and exit.",
+    )
+    return parser.parse_args(argv)
+
+
+if __name__ == "__main__":
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
+    )
+    sys.exit(asyncio.run(_run(parse_args())))

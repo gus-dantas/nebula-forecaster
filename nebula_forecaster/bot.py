@@ -1,0 +1,467 @@
+"""NebulaForecaster: Decorrelated 3-lab ensemble subclass of Metaculus ForecastBot."""
+
+from __future__ import annotations
+
+import asyncio
+import contextvars
+import json
+import logging
+from collections.abc import Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from forecasting_tools import (
+    BinaryPrediction,
+    BinaryQuestion,
+    ConditionalPrediction,
+    ConditionalQuestion,
+    DatePercentile,
+    DateQuestion,
+    ForecastBot,
+    GeneralLlm,
+    MetaculusQuestion,
+    MultipleChoiceQuestion,
+    NumericDistribution,
+    NumericQuestion,
+    Percentile,
+    PredictedOptionList,
+    PredictionTypes,
+    ReasonedPrediction,
+    clean_indents,
+    structure_output,
+)
+from forecasting_tools.data_models.forecast_report import ResearchWithPredictions
+
+from nebula_forecaster.aggregation import (
+    aggregate_binary,
+    aggregate_multiple_choice,
+    aggregate_numeric_cdfs,
+    canonicalize_option_list,
+    fallback_parse_binary,
+    fallback_parse_date_percentiles,
+    fallback_parse_multiple_choice,
+    fallback_parse_numeric_percentiles,
+)
+from nebula_forecaster.config import BotConfig, ModelSlot
+from nebula_forecaster.prompts import (
+    build_binary_prompt,
+    build_date_prompt,
+    build_multiple_choice_prompt,
+    build_numeric_prompt,
+)
+from nebula_forecaster.research import run_research_pipeline
+
+logger = logging.getLogger(__name__)
+
+_ACTIVE_SLOT: contextvars.ContextVar[ModelSlot | None] = contextvars.ContextVar(
+    "nebula_active_slot", default=None
+)
+
+
+def _make_general_llm(
+    model: str,
+    reasoning_effort: str | None = None,
+    timeout: int = 240,
+    max_tokens: int = 8000,
+    allowed_tries: int = 2,
+) -> GeneralLlm:
+    kwargs: dict[str, Any] = {
+        "model": model,
+        "temperature": None,
+        "timeout": timeout,
+        "max_tokens": max_tokens,
+        "allowed_tries": allowed_tries,
+    }
+    if reasoning_effort:
+        kwargs["reasoning"] = {"effort": reasoning_effort}
+    return GeneralLlm(**kwargs)
+
+
+class NebulaForecaster(ForecastBot):
+    """Decorrelated multi-family AI forecasting bot for Metaculus FutureEval."""
+
+    def __init__(
+        self,
+        config: BotConfig,
+        publish_reports_to_metaculus: bool = True,
+        skip_previously_forecasted_questions: bool = True,
+        **kwargs: Any,
+    ) -> None:
+        self.bot_config = config
+        self._slot_llms: dict[str, GeneralLlm] = {
+            slot.name: _make_general_llm(
+                model=slot.model,
+                reasoning_effort=slot.reasoning_effort,
+                timeout=slot.timeout,
+                max_tokens=slot.max_tokens,
+                allowed_tries=2,
+            )
+            for slot in config.ensemble
+        }
+        self._researcher_llm = _make_general_llm(
+            model=config.researcher_model,
+            reasoning_effort="low",
+            timeout=150,
+            max_tokens=4000,
+            allowed_tries=2,
+        )
+        self._researcher_fallback_llm = _make_general_llm(
+            model=config.researcher_fallback_model,
+            reasoning_effort="low",
+            timeout=150,
+            max_tokens=4000,
+            allowed_tries=1,
+        )
+        self._parser_llm = _make_general_llm(
+            model=config.parser_model,
+            reasoning_effort=None,
+            timeout=90,
+            max_tokens=2000,
+            allowed_tries=2,
+        )
+        self._question_semaphore = asyncio.Semaphore(config.max_concurrent_questions)
+        self._last_member_weights: dict[int, list[float]] = {}
+
+        super().__init__(
+            research_reports_per_question=1,
+            predictions_per_research_report=len(config.ensemble),
+            use_research_summary_to_forecast=False,
+            publish_reports_to_metaculus=publish_reports_to_metaculus,
+            skip_previously_forecasted_questions=skip_previously_forecasted_questions,
+            extra_metadata_in_explanation=False,
+            llms={
+                "default": next(iter(self._slot_llms.values())),
+                "parser": self._parser_llm,
+                "researcher": self._researcher_llm,
+                "summarizer": self._parser_llm,
+            },
+            **kwargs,
+        )
+
+    def _seconds_until_close(self, question: MetaculusQuestion) -> float | None:
+        close_time = getattr(question, "close_time", None)
+        if not isinstance(close_time, datetime):
+            return None
+        now = datetime.now(UTC)
+        target = close_time if close_time.tzinfo else close_time.replace(tzinfo=UTC)
+        return (target - now).total_seconds()
+
+    def _active_forecaster_llm(self) -> tuple[str, GeneralLlm]:
+        slot = _ACTIVE_SLOT.get()
+        if slot is not None and slot.name in self._slot_llms:
+            return slot.name, self._slot_llms[slot.name]
+        first = self.bot_config.ensemble[0]
+        return first.name, self._slot_llms[first.name]
+
+    async def run_research(self, question: MetaculusQuestion) -> str:
+        async with self._question_semaphore:
+            secs_left = self._seconds_until_close(question)
+            if secs_left is not None and secs_left < self.bot_config.min_seconds_before_close:
+                raise RuntimeError(
+                    f"Skipping question {question.id_of_post}: only {secs_left:.0f}s left before close."
+                )
+            fast_path = (
+                secs_left is not None
+                and secs_left < self.bot_config.fast_path_seconds_before_close
+            )
+            return await run_research_pipeline(
+                question=question,
+                config=self.bot_config,
+                researcher_llm=self._researcher_llm,
+                fallback_researcher_llm=self._researcher_fallback_llm,
+                fast_path=fast_path,
+            )
+
+    async def _run_slot_prediction(
+        self, slot: ModelSlot, question: MetaculusQuestion, research: str
+    ) -> tuple[ModelSlot, ReasonedPrediction[Any]]:
+        token = _ACTIVE_SLOT.set(slot)
+        try:
+            pred = await self._make_prediction(question, research)
+            tagged_reasoning = f"### Model: {slot.name} ({slot.model})\n{pred.reasoning}"
+            return slot, ReasonedPrediction(
+                prediction_value=pred.prediction_value,
+                reasoning=tagged_reasoning,
+            )
+        finally:
+            _ACTIVE_SLOT.reset(token)
+
+    async def _research_and_make_predictions(
+        self, question: MetaculusQuestion
+    ) -> ResearchWithPredictions[PredictionTypes]:
+        notepad = await self._get_notepad(question)
+        notepad.total_research_reports_attempted += 1
+        research = await self.run_research(question)
+
+        tasks = [
+            self._run_slot_prediction(slot, question, research)
+            for slot in self.bot_config.ensemble
+        ]
+        raw_results = await asyncio.gather(*tasks, return_exceptions=True)
+
+        valid_predictions: list[ReasonedPrediction[Any]] = []
+        valid_weights: list[float] = []
+        errors: list[str] = []
+        member_summary: list[dict[str, Any]] = []
+
+        for slot, res in zip(self.bot_config.ensemble, raw_results):
+            if isinstance(res, BaseException):
+                logger.warning("Ensemble slot %s failed on post %s: %s", slot.name, question.id_of_post, res)
+                errors.append(f"{slot.name}: {type(res).__name__}: {res}")
+            else:
+                _, reasoned = res
+                valid_predictions.append(reasoned)
+                valid_weights.append(slot.weight)
+                member_summary.append({"slot": slot.name, "model": slot.model})
+
+        if not valid_predictions:
+            raise RuntimeError(
+                f"All {len(self.bot_config.ensemble)} ensemble models failed on post {question.id_of_post}: {errors}"
+            )
+
+        qid = int(question.id_of_question or question.id_of_post or id(question))
+        self._last_member_weights[qid] = valid_weights
+        self._record_capture(question, member_summary, errors)
+
+        return ResearchWithPredictions(
+            research_report=research,
+            summary_report="",
+            errors=errors,
+            predictions=valid_predictions,
+        )
+
+    def _record_capture(
+        self,
+        question: MetaculusQuestion,
+        members: list[dict[str, Any]],
+        errors: Sequence[str],
+    ) -> None:
+        try:
+            path = Path(self.bot_config.captures_path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            row = {
+                "timestamp_utc": datetime.now(UTC).isoformat(),
+                "post_id": question.id_of_post,
+                "question_id": question.id_of_question,
+                "question_type": type(question).__name__,
+                "profile": self.bot_config.profile,
+                "succeeded_members": members,
+                "error_count": len(errors),
+            }
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(row) + "\n")
+        except Exception as exc:
+            logger.debug("Capture write skipped: %s", exc)
+
+    async def _aggregate_predictions(
+        self,
+        predictions: list[PredictionTypes],
+        question: MetaculusQuestion,
+    ) -> PredictionTypes:
+        qid = int(question.id_of_question or question.id_of_post or id(question))
+        weights = self._last_member_weights.get(qid)
+
+        if isinstance(question, BinaryQuestion):
+            return aggregate_binary(
+                [float(p) for p in predictions],  # type: ignore[arg-type]
+                weights=weights,
+                clip_min=self.bot_config.binary_clip_min,
+                clip_max=self.bot_config.binary_clip_max,
+            )
+        if isinstance(question, MultipleChoiceQuestion):
+            return aggregate_multiple_choice(
+                predictions,  # type: ignore[arg-type]
+                question=question,
+                weights=weights,
+                prob_floor=self.bot_config.mc_prob_floor,
+            )
+        if isinstance(question, (NumericQuestion, DateQuestion)):
+            return aggregate_numeric_cdfs(
+                predictions,  # type: ignore[arg-type]
+                question=question,
+                weights=weights,
+                tail_humility_weight=self.bot_config.tail_humility_weight,
+            )
+        return await super()._aggregate_predictions(predictions, question)
+
+    def _bound_messages(self, question: NumericQuestion | DateQuestion) -> tuple[str, str]:
+        if isinstance(question, NumericQuestion):
+            upper = (
+                question.nominal_upper_bound
+                if question.nominal_upper_bound is not None
+                else question.upper_bound
+            )
+            lower = (
+                question.nominal_lower_bound
+                if question.nominal_lower_bound is not None
+                else question.lower_bound
+            )
+            unit = f" {question.unit_of_measure}" if question.unit_of_measure else ""
+        else:
+            upper = question.upper_bound.date().isoformat()
+            lower = question.lower_bound.date().isoformat()
+            unit = ""
+
+        upper_msg = (
+            f"The upper scale reference is {upper}{unit} (open upper bound: outcomes can exceed it)."
+            if question.open_upper_bound
+            else f"The outcome CANNOT be higher than {upper}{unit} (closed upper bound)."
+        )
+        lower_msg = (
+            f"The lower scale reference is {lower}{unit} (open lower bound: outcomes can fall below it)."
+            if question.open_lower_bound
+            else f"The outcome CANNOT be lower than {lower}{unit} (closed lower bound)."
+        )
+        return lower_msg, upper_msg
+
+    async def _run_forecast_on_binary(
+        self, question: BinaryQuestion, research: str
+    ) -> ReasonedPrediction[float]:
+        slot_name, llm = self._active_forecaster_llm()
+        prompt = build_binary_prompt(question, research)
+        reasoning = await llm.invoke(prompt)
+
+        prob: float | None = None
+        try:
+            parsed: BinaryPrediction = await structure_output(
+                reasoning,
+                BinaryPrediction,
+                model=self._parser_llm,
+                num_validation_samples=1,
+            )
+            prob = max(
+                self.bot_config.binary_clip_min,
+                min(self.bot_config.binary_clip_max, parsed.prediction_in_decimal),
+            )
+        except Exception as exc:
+            logger.warning("Structured binary parse failed for %s: %s; using regex.", slot_name, exc)
+            prob = fallback_parse_binary(reasoning)
+
+        if prob is None:
+            raise ValueError(f"Could not parse binary probability from {slot_name} output.")
+        return ReasonedPrediction(prediction_value=prob, reasoning=reasoning)
+
+    async def _run_forecast_on_multiple_choice(
+        self, question: MultipleChoiceQuestion, research: str
+    ) -> ReasonedPrediction[PredictedOptionList]:
+        slot_name, llm = self._active_forecaster_llm()
+        prompt = build_multiple_choice_prompt(question, research)
+        reasoning = await llm.invoke(prompt)
+
+        parsed_list: PredictedOptionList | None = None
+        parsing_instructions = clean_indents(
+            f"""
+            Every option_name MUST be one of these exact strings:
+            {question.options}
+            Include every option even if its probability is small or 0%.
+            """
+        )
+        try:
+            raw_list: PredictedOptionList = await structure_output(
+                text_to_structure=reasoning,
+                output_type=PredictedOptionList,
+                model=self._parser_llm,
+                num_validation_samples=1,
+                additional_instructions=parsing_instructions,
+            )
+            parsed_list = canonicalize_option_list(
+                raw_list, question.options, prob_floor=self.bot_config.mc_prob_floor
+            )
+        except Exception as exc:
+            logger.warning("Structured MC parse failed for %s: %s; using regex.", slot_name, exc)
+            parsed_list = fallback_parse_multiple_choice(reasoning, question.options)
+
+        if parsed_list is None:
+            raise ValueError(f"Could not parse multiple-choice options from {slot_name} output.")
+        return ReasonedPrediction(prediction_value=parsed_list, reasoning=reasoning)
+
+    async def _run_forecast_on_numeric(
+        self, question: NumericQuestion, research: str
+    ) -> ReasonedPrediction[NumericDistribution]:
+        slot_name, llm = self._active_forecaster_llm()
+        lower_msg, upper_msg = self._bound_messages(question)
+        prompt = build_numeric_prompt(question, research, lower_msg, upper_msg)
+        reasoning = await llm.invoke(prompt)
+
+        percentiles: list[Percentile] | None = None
+        parsing_instructions = clean_indents(
+            f"""
+            Extract the single final percentile distribution for "{question.question_text}".
+            Convert percentages or unit scales strictly to the units requested ({question.unit_of_measure}).
+            Values must be strictly increasing from lowest percentile to highest percentile.
+            """
+        )
+        try:
+            percentiles = await structure_output(
+                reasoning,
+                list[Percentile],
+                model=self._parser_llm,
+                num_validation_samples=1,
+                additional_instructions=parsing_instructions,
+            )
+        except Exception as exc:
+            logger.warning("Structured numeric parse failed for %s: %s; using regex.", slot_name, exc)
+            percentiles = fallback_parse_numeric_percentiles(reasoning)
+
+        if not percentiles:
+            raise ValueError(f"Could not parse numeric percentiles from {slot_name} output.")
+        dist = NumericDistribution.from_question(percentiles, question, standardize_cdf=True)
+        return ReasonedPrediction(prediction_value=dist, reasoning=reasoning)
+
+    async def _run_forecast_on_date(
+        self, question: DateQuestion, research: str
+    ) -> ReasonedPrediction[NumericDistribution]:
+        slot_name, llm = self._active_forecaster_llm()
+        lower_msg, upper_msg = self._bound_messages(question)
+        prompt = build_date_prompt(question, research, lower_msg, upper_msg)
+        reasoning = await llm.invoke(prompt)
+
+        percentiles: list[Percentile] | None = None
+        parsing_instructions = clean_indents(
+            f"""
+            Extract the single final chronological date percentile distribution for "{question.question_text}".
+            Assume midnight UTC when no time is specified.
+            """
+        )
+        try:
+            date_percentiles: list[DatePercentile] = await structure_output(
+                reasoning,
+                list[DatePercentile],
+                model=self._parser_llm,
+                num_validation_samples=1,
+                additional_instructions=parsing_instructions,
+            )
+            percentiles = [
+                Percentile(percentile=dp.percentile, value=dp.value.timestamp())
+                for dp in date_percentiles
+            ]
+        except Exception as exc:
+            logger.warning("Structured date parse failed for %s: %s; using regex.", slot_name, exc)
+            percentiles = fallback_parse_date_percentiles(reasoning)
+
+        if not percentiles:
+            raise ValueError(f"Could not parse date percentiles from {slot_name} output.")
+        dist = NumericDistribution.from_question(percentiles, question, standardize_cdf=True)
+        return ReasonedPrediction(prediction_value=dist, reasoning=reasoning)
+
+    async def _run_forecast_on_conditional(
+        self, question: ConditionalQuestion, research: str
+    ) -> ReasonedPrediction[ConditionalPrediction]:
+        parent_info = await self._make_prediction(question.parent, research)
+        child_info = await self._make_prediction(question.child, research)
+        yes_info = await self._make_prediction(question.question_yes, research)
+        no_info = await self._make_prediction(question.question_no, research)
+        prediction = ConditionalPrediction(
+            parent=parent_info.prediction_value,  # type: ignore[arg-type]
+            child=child_info.prediction_value,  # type: ignore[arg-type]
+            prediction_yes=yes_info.prediction_value,  # type: ignore[arg-type]
+            prediction_no=no_info.prediction_value,  # type: ignore[arg-type]
+        )
+        reasoning = (
+            f"Parent: {parent_info.prediction_value}\n"
+            f"Child: {child_info.prediction_value}\n"
+            f"If Yes: {yes_info.prediction_value}\n"
+            f"If No: {no_info.prediction_value}"
+        )
+        return ReasonedPrediction(prediction_value=prediction, reasoning=reasoning)

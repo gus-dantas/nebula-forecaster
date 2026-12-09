@@ -1,0 +1,71 @@
+name: Run Nebula Forecaster
+
+on:
+  schedule:
+    # Run every 30 minutes to catch every 3-hour FutureEval & MiniBench question window
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Tournament mode"
+        required: true
+        default: "tournament"
+        type: choice
+        options:
+          - tournament
+          - minibench
+          - fall
+          - spring
+          - test_questions
+      profile:
+        description: "Ensemble budget profile"
+        required: true
+        default: "balanced"
+        type: choice
+        options:
+          - balanced
+          - eco
+          - frontier
+      dry_run:
+        description: "Dry run (do not publish to Metaculus)"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: nebula-forecaster-run
+  cancel-in-progress: false
+
+jobs:
+  forecast:
+    if: github.event_name == 'workflow_dispatch' || vars.ENABLE_SCHEDULE == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Run forecasting bot
+        env:
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          ASKNEWS_API_KEY: ${{ secrets.ASKNEWS_API_KEY }}
+          ASKNEWS_CLIENT_ID: ${{ secrets.ASKNEWS_CLIENT_ID }}
+          ASKNEWS_SECRET: ${{ secrets.ASKNEWS_SECRET }}
+          MAX_RUN_COST_USD: "8.0"
+        run: |
+          MODE="${{ github.event.inputs.mode || 'tournament' }}"
+          PROFILE="${{ github.event.inputs.profile || 'balanced' }}"
+          DRY_FLAG=""
+          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
+            DRY_FLAG="--dry-run"
+          fi
+          uv run python main.py --mode "$MODE" --profile "$PROFILE" $DRY_FLAG

@@ -14,6 +14,7 @@ on:
         options:
           - tournament
           - minibench
+          - market_pulse
           - fall
           - spring
           - test_questions

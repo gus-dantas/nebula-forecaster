@@ -166,30 +166,68 @@ def has_asknews_credentials() -> bool:
     )
 
 
-async def check_openrouter_balance(api_key: str | None = None) -> dict[str, float | str | None]:
-    """Query OpenRouter's /auth/key endpoint to inspect credit usage and remaining limit."""
-    key = api_key or os.getenv("OPENROUTER_API_KEY")
+async def check_openrouter_balance(api_key: str | None = None) -> dict[str, float | str | bool | None]:
+    """Query OpenRouter's /auth/key and /credits endpoints to inspect true spendable balance."""
+    key = (api_key or os.getenv("OPENROUTER_API_KEY") or "").strip()
     if not key:
-        return {"status": "missing_key", "limit": None, "limit_remaining": None, "usage": None}
+        return {
+            "status": "missing_key",
+            "limit": None,
+            "limit_remaining": None,
+            "account_remaining": None,
+            "effective_remaining": None,
+            "usage": None,
+            "is_free_tier": None,
+        }
+    headers = {"Authorization": f"Bearer {key}"}
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
-            resp = await client.get(
-                "https://openrouter.ai/api/v1/auth/key",
-                headers={"Authorization": f"Bearer {key}"},
-            )
+            resp = await client.get("https://openrouter.ai/api/v1/auth/key", headers=headers)
             resp.raise_for_status()
             data = resp.json().get("data", {})
+
+            limit_remaining = data.get("limit_remaining")
+            is_free_tier = data.get("is_free_tier")
+            account_remaining: float | None = None
+
+            try:
+                cred_resp = await client.get("https://openrouter.ai/api/v1/credits", headers=headers)
+                if cred_resp.status_code == 200:
+                    cdata = cred_resp.json().get("data", {})
+                    total_credits = cdata.get("total_credits")
+                    total_usage = cdata.get("total_usage")
+                    if isinstance(total_credits, (int, float)) and isinstance(total_usage, (int, float)):
+                        if total_credits > 0:
+                            account_remaining = max(0.0, float(total_credits) - float(total_usage))
+                        elif is_free_tier is True:
+                            account_remaining = 0.0
+            except Exception:
+                pass
+
+            candidates = [
+                float(x)
+                for x in (limit_remaining, account_remaining)
+                if isinstance(x, (int, float))
+            ]
+            effective_remaining = min(candidates) if candidates else None
+
             return {
                 "status": "ok",
                 "label": data.get("label"),
                 "limit": data.get("limit"),
-                "limit_remaining": data.get("limit_remaining"),
+                "limit_remaining": limit_remaining,
+                "account_remaining": account_remaining,
+                "effective_remaining": effective_remaining,
                 "usage": data.get("usage"),
+                "is_free_tier": is_free_tier,
             }
     except Exception as exc:
         return {
             "status": f"error: {type(exc).__name__}",
             "limit": None,
             "limit_remaining": None,
+            "account_remaining": None,
+            "effective_remaining": None,
             "usage": None,
+            "is_free_tier": None,
         }

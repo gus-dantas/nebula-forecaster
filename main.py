@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 RunMode = Literal[
     "tournament",
     "minibench",
+    "market_pulse",
     "fall",
     "spring",
     "test_questions",
@@ -54,9 +55,17 @@ async def _run(args: argparse.Namespace) -> int:
 
     bal = await check_openrouter_balance()
     logger.info("OpenRouter credit balance check: %s", bal)
-    remaining = bal.get("limit_remaining")
+    remaining = bal.get("effective_remaining")
     if isinstance(remaining, (int, float)) and remaining < 0.50:
-        logger.error("OpenRouter limit_remaining ($%.2f) is below $0.50 safety floor; aborting.", remaining)
+        logger.error(
+            "OpenRouter spendable balance ($%.2f) is below $0.50 safety floor "
+            "(key limit_remaining=%s, account_remaining=%s, is_free_tier=%s). "
+            "Add credits at https://openrouter.ai/settings/credits; aborting.",
+            remaining,
+            bal.get("limit_remaining"),
+            bal.get("account_remaining"),
+            bal.get("is_free_tier"),
+        )
         return 1
 
     bot = NebulaForecaster(
@@ -76,6 +85,7 @@ async def _run(args: argparse.Namespace) -> int:
             tournaments: list[int | str] = [
                 client.CURRENT_AI_COMPETITION_ID,
                 client.CURRENT_MINIBENCH_ID,
+                client.CURRENT_MARKET_PULSE_ID,
             ]
             for tid in tournaments:
                 logger.info("Checking tournament %s...", tid)
@@ -84,6 +94,10 @@ async def _run(args: argparse.Namespace) -> int:
         elif args.mode == "minibench":
             reports = await bot.forecast_on_tournament(
                 client.CURRENT_MINIBENCH_ID, return_exceptions=True
+            )
+        elif args.mode == "market_pulse":
+            reports = await bot.forecast_on_tournament(
+                client.CURRENT_MARKET_PULSE_ID, return_exceptions=True
             )
         elif args.mode == "fall":
             reports = await bot.forecast_on_tournament("fall-futureeval-2026", return_exceptions=True)
@@ -121,9 +135,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run Nebula Forecaster on Metaculus FutureEval")
     parser.add_argument(
         "--mode",
-        choices=["tournament", "minibench", "fall", "spring", "test_questions", "metaculus_cup"],
+        choices=[
+            "tournament",
+            "minibench",
+            "market_pulse",
+            "fall",
+            "spring",
+            "test_questions",
+            "metaculus_cup",
+        ],
         default="tournament",
-        help="Target competition mode (default: tournament = seasonal + minibench).",
+        help="Target competition mode (default: tournament = seasonal + minibench + market pulse).",
     )
     parser.add_argument(
         "--profile",

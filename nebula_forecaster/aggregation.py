@@ -203,11 +203,66 @@ def aggregate_multiple_choice(
     )
 
 
+def clamp_percentiles_to_question(
+    percentiles: Sequence[Percentile],
+    question: NumericQuestion | DateQuestion,
+) -> list[Percentile]:
+    """Clamp raw LLM percentiles into forecasting_tools' valid bound envelope while staying strictly increasing."""
+    if not percentiles:
+        return []
+
+    if isinstance(question, DateQuestion):
+        lower = float(question.lower_bound.timestamp())
+        upper = float(question.upper_bound.timestamp())
+    else:
+        lower = float(
+            question.nominal_lower_bound
+            if question.nominal_lower_bound is not None
+            else question.lower_bound
+        )
+        upper = float(
+            question.nominal_upper_bound
+            if question.nominal_upper_bound is not None
+            else question.upper_bound
+        )
+
+    span = max(upper - lower, 1e-6)
+    min_allowed = lower - 1.75 * span if question.open_lower_bound else lower
+    max_allowed = upper + 1.75 * span if question.open_upper_bound else upper
+
+    ordered = sorted(percentiles, key=lambda p: p.percentile)
+    vals = [max(min_allowed, min(max_allowed, float(p.value))) for p in ordered]
+
+    # forecasting_tools requires at least one percentile within [lower - 0.25*span, upper + 0.25*span]
+    wiggle_low = lower - 0.20 * span if question.open_lower_bound else lower
+    wiggle_high = upper + 0.20 * span if question.open_upper_bound else upper
+    if not any(wiggle_low <= v <= wiggle_high for v in vals):
+        if vals[0] > wiggle_high:
+            vals[0] = wiggle_high
+        elif vals[-1] < wiggle_low:
+            vals[-1] = wiggle_low
+
+    # Enforce strict monotonicity inside [min_allowed, max_allowed]
+    step = max(span * 1e-4, 1e-5)
+    for i in range(1, len(vals)):
+        if vals[i] <= vals[i - 1]:
+            vals[i] = min(max_allowed, vals[i - 1] + step)
+    # Backward pass if clamping compressed the top edge
+    for i in range(len(vals) - 2, -1, -1):
+        if vals[i] >= vals[i + 1]:
+            vals[i] = max(min_allowed, vals[i + 1] - step)
+
+    return [
+        Percentile(percentile=float(p.percentile), value=float(v))
+        for p, v in zip(ordered, vals)
+    ]
+
+
 def aggregate_numeric_cdfs(
     predictions: Sequence[NumericDistribution],
     question: NumericQuestion | DateQuestion,
     weights: Sequence[float] | None = None,
-    tail_humility_weight: float = 0.05,
+    tail_humility_weight: float = 0.015,
 ) -> NumericDistribution:
     """Pointwise weighted mean of member CDFs with tail-humility uniform mixing.
 
@@ -215,6 +270,7 @@ def aggregate_numeric_cdfs(
     mixture of predictive densities (preserving disagreement uncertainty across labs),
     whereas taking the median artificially sharpens tails and destroys variance.
     Adding a small uniform tail-humility component prevents catastrophic log-loss on shocks.
+    For DateQuestions, humility mass is placed only on recent/future dates rather than distant past dates.
     """
     if not predictions:
         raise ValueError("Cannot aggregate empty numeric distributions.")
@@ -241,7 +297,19 @@ def aggregate_numeric_cdfs(
     # Build a smooth uniform-on-grid tail-humility CDF respecting open/closed bounds
     low_edge = 0.01 if question.open_lower_bound else 0.0
     high_edge = 0.99 if question.open_upper_bound else 1.0
-    uniform_cdf = np.linspace(low_edge, high_edge, n_points)
+    if isinstance(question, DateQuestion):
+        # Avoid allocating uniform humility mass to distant past dates that cannot resolve
+        recent_floor_ts = datetime.now(UTC).timestamp() - 14.0 * 86400.0
+        x_arr = np.array(x_axis, dtype=float)
+        future_indices = np.where(x_arr >= recent_floor_ts)[0]
+        if len(future_indices) >= 2 and int(future_indices[0]) > 0:
+            start_idx = int(future_indices[0])
+            uniform_cdf = np.zeros(n_points, dtype=float)
+            uniform_cdf[start_idx:] = np.linspace(low_edge, high_edge, n_points - start_idx)
+        else:
+            uniform_cdf = np.linspace(low_edge, high_edge, n_points)
+    else:
+        uniform_cdf = np.linspace(low_edge, high_edge, n_points)
 
     alpha = max(0.0, min(0.25, float(tail_humility_weight)))
     mixed_cdf = (1.0 - alpha) * mean_cdf + alpha * uniform_cdf

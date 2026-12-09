@@ -22,6 +22,7 @@ from nebula_forecaster.aggregation import (
     aggregate_multiple_choice,
     aggregate_numeric_cdfs,
     canonicalize_option_list,
+    clamp_percentiles_to_question,
     fallback_parse_binary,
     fallback_parse_date_percentiles,
     fallback_parse_multiple_choice,
@@ -330,3 +331,37 @@ async def test_bot_end_to_end_mc_numeric_and_date(tmp_path) -> None:
     ):
         date_report = await bot.forecast_question(_make_date_question())
     assert len(date_report.prediction.get_cdf()) > 50
+
+
+def test_clamp_percentiles_handles_far_out_of_bounds_date() -> None:
+    """Reproduce the exact DateQuestion validation failure seen on post 43324 and verify clean handling."""
+    q = DateQuestion(
+        question_text="When will martial law be lifted in Ukraine?",
+        background_info="",
+        resolution_criteria="",
+        fine_print="",
+        page_url="https://www.metaculus.com/questions/43324/",
+        id_of_post=43324,
+        id_of_question=43324,
+        lower_bound=datetime(2022, 5, 1, tzinfo=UTC),
+        upper_bound=datetime(2027, 5, 28, tzinfo=UTC),
+        open_lower_bound=False,
+        open_upper_bound=True,
+    )
+    far_future = [
+        Percentile(percentile=0.1, value=datetime(2028, 12, 31, tzinfo=UTC).timestamp()),
+        Percentile(percentile=0.2, value=datetime(2029, 6, 30, tzinfo=UTC).timestamp()),
+        Percentile(percentile=0.4, value=datetime(2031, 1, 1, tzinfo=UTC).timestamp()),
+        Percentile(percentile=0.6, value=datetime(2033, 1, 1, tzinfo=UTC).timestamp()),
+        Percentile(percentile=0.8, value=datetime(2036, 1, 1, tzinfo=UTC).timestamp()),
+        Percentile(percentile=0.9, value=datetime(2038, 12, 31, tzinfo=UTC).timestamp()),
+    ]
+    clamped = clamp_percentiles_to_question(far_future, q)
+    dist = NumericDistribution.from_question(clamped, q, standardize_cdf=True)
+    agg = aggregate_numeric_cdfs([dist, dist], q, tail_humility_weight=0.015)
+    cdf = agg.get_cdf()
+    # Past date in 2025 should add no extra uniform-humility mass above Metaculus's min-step floor
+    ts_2025 = datetime(2025, 1, 1, tzinfo=UTC).timestamp()
+    base_past_max = max(pt.percentile for pt in dist.get_cdf() if pt.value <= ts_2025)
+    agg_past_max = max(pt.percentile for pt in cdf if pt.value <= ts_2025)
+    assert agg_past_max <= base_past_max + 0.005

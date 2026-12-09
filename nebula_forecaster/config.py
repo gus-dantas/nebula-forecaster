@@ -34,7 +34,7 @@ class BotConfig:
     researcher_fallback_model: str = "openrouter/openai/gpt-6.2-sol:online"
     parser_model: str = "openrouter/openai/gpt-6-luna-pro"
     max_research_chars: int = 16000
-    tail_humility_weight: float = 0.05
+    tail_humility_weight: float = 0.015
     binary_clip_min: float = 0.01
     binary_clip_max: float = 0.99
     mc_prob_floor: float = 0.005
@@ -42,6 +42,7 @@ class BotConfig:
     max_run_cost_usd: float = 12.0
     min_seconds_before_close: int = 90
     fast_path_seconds_before_close: int = 360
+    market_pulse_max_seconds_before_close: int = 43200
     enable_prediction_markets: bool = True
     enable_quant_anchor: bool = True
     enable_resolution_fetch: bool = True

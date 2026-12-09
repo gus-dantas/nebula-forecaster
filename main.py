@@ -55,19 +55,21 @@ def _discover_active_tournaments(client: MetaculusClient) -> list[int | str]:
             now_iso = datetime.now(UTC).isoformat()
             for item in resp.json():
                 slug = str(item.get("slug") or "").strip()
+                name = str(item.get("name") or "").strip().lower()
                 fend = str(item.get("forecasting_end_date") or "")
                 bots = str(item.get("bot_leaderboard_status") or "")
-                if not slug or slug.lower() in seen_slugs:
+                tid_key = slug.lower() if slug else str(item.get("id") or "")
+                if not tid_key or tid_key in seen_slugs:
                     continue
                 if fend and fend < now_iso:
                     continue
                 if (
-                    ("futureeval" in slug.lower() and bots == "bots_only")
-                    or ("market-pulse" in slug.lower() and bots == "include")
-                    or ("minibench" in slug.lower())
+                    (("futureeval" in slug.lower() or "futureeval" in name) and bots == "bots_only")
+                    or (("market-pulse" in slug.lower() or "market pulse" in name) and bots == "include")
+                    or ("minibench" in slug.lower() or "minibench" in name)
                 ):
-                    tournaments.append(slug)
-                    seen_slugs.add(slug.lower())
+                    tournaments.append(slug or int(item["id"]))
+                    seen_slugs.add(tid_key)
     except Exception as exc:
         logger.debug("Tournament auto-discovery skipped: %s", exc)
     return tournaments
@@ -88,6 +90,58 @@ def _check_required_env(dry_run: bool) -> None:
         logger.info("DRY RUN mode enabled: forecasts will NOT be published to Metaculus.")
 
 
+def _is_market_pulse(tid: int | str) -> bool:
+    return "market-pulse" in str(tid).lower()
+
+
+def _filter_market_pulse_due(
+    questions: list,
+    min_seconds: int,
+    max_seconds: int,
+) -> list:
+    """Keep only spot-scored Market Pulse questions closing within the fresh-data window."""
+    now = datetime.now(UTC)
+    due = []
+    for q in questions:
+        if getattr(q, "already_forecasted", False):
+            continue
+        ct = getattr(q, "close_time", None)
+        if isinstance(ct, datetime):
+            target = ct if ct.tzinfo else ct.replace(tzinfo=UTC)
+            secs = (target - now).total_seconds()
+            if min_seconds <= secs <= max_seconds:
+                due.append(q)
+        else:
+            due.append(q)
+    return due
+
+
+async def _forecast_tournament(
+    bot: NebulaForecaster,
+    client: MetaculusClient,
+    tid: int | str,
+    config,
+) -> list:
+    if _is_market_pulse(tid):
+        open_qs = client.get_all_open_questions_from_tournament(tid)
+        due = _filter_market_pulse_due(
+            open_qs,
+            min_seconds=config.min_seconds_before_close,
+            max_seconds=config.market_pulse_max_seconds_before_close,
+        )
+        if not due:
+            logger.info(
+                "Market Pulse %s: %d open question(s), 0 within %dh spot-score window.",
+                tid,
+                len(open_qs),
+                config.market_pulse_max_seconds_before_close // 3600,
+            )
+            return []
+        logger.info("Market Pulse %s: forecasting %d question(s) inside close window.", tid, len(due))
+        return await bot.forecast_questions(due, return_exceptions=True)
+    return await bot.forecast_on_tournament(tid, return_exceptions=True)
+
+
 async def _run(args: argparse.Namespace) -> int:
     if args.check_balance:
         bal = await check_openrouter_balance()
@@ -99,6 +153,7 @@ async def _run(args: argparse.Namespace) -> int:
 
     bal = await check_openrouter_balance()
     logger.info("OpenRouter credit balance check: %s", bal)
+    start_usage = bal.get("usage") if isinstance(bal.get("usage"), (int, float)) else None
     remaining = bal.get("effective_remaining")
     if isinstance(remaining, (int, float)) and remaining < 0.50:
         logger.error(
@@ -129,15 +184,37 @@ async def _run(args: argparse.Namespace) -> int:
             tournaments = _discover_active_tournaments(client)
             for tid in tournaments:
                 logger.info("Checking tournament %s...", tid)
-                batch = await bot.forecast_on_tournament(tid, return_exceptions=True)
+                batch = await _forecast_tournament(bot, client, tid, config)
                 reports.extend(batch)
+                if batch:
+                    mid_bal = await check_openrouter_balance()
+                    mid_rem = mid_bal.get("effective_remaining")
+                    mid_usage = mid_bal.get("usage")
+                    real_spent = (
+                        float(mid_usage) - float(start_usage)
+                        if isinstance(mid_usage, (int, float)) and start_usage is not None
+                        else 0.0
+                    )
+                    if real_spent >= config.max_run_cost_usd:
+                        logger.warning(
+                            "Real OpenRouter run spend ($%.4f) reached cap ($%.2f); stopping remaining tournaments.",
+                            real_spent,
+                            config.max_run_cost_usd,
+                        )
+                        break
+                    if isinstance(mid_rem, (int, float)) and mid_rem < 0.50:
+                        logger.warning(
+                            "OpenRouter spendable balance ($%.2f) dropped below $0.50 safety floor; stopping.",
+                            mid_rem,
+                        )
+                        break
         elif args.mode == "minibench":
             reports = await bot.forecast_on_tournament(
                 client.CURRENT_MINIBENCH_ID, return_exceptions=True
             )
         elif args.mode == "market_pulse":
-            reports = await bot.forecast_on_tournament(
-                client.CURRENT_MARKET_PULSE_ID, return_exceptions=True
+            reports = await _forecast_tournament(
+                bot, client, client.CURRENT_MARKET_PULSE_ID, config
             )
         elif args.mode == "fall":
             reports = await bot.forecast_on_tournament("fall-futureeval-2026", return_exceptions=True)
@@ -157,11 +234,21 @@ async def _run(args: argparse.Namespace) -> int:
                 questions = questions[: args.limit]
             reports = await bot.forecast_questions(questions, return_exceptions=True)
 
+        end_bal = await check_openrouter_balance()
+        end_usage = end_bal.get("usage")
+        real_spent = (
+            float(end_usage) - float(start_usage)
+            if isinstance(end_usage, (int, float)) and start_usage is not None
+            else None
+        )
         logger.info(
-            "Run finished. Forecasted %d item(s). Tracked LLM cost: $%.4f / $%.2f cap.",
+            "Run finished. Forecasted %d item(s). LiteLLM est: $%.4f | Real OpenRouter spend: %s | Remaining: %s.",
             len(reports),
             cost_manager.current_usage,
-            config.max_run_cost_usd,
+            f"${real_spent:.4f}" if real_spent is not None else "n/a",
+            f"${end_bal.get('effective_remaining'):.2f}"
+            if isinstance(end_bal.get("effective_remaining"), (int, float))
+            else "n/a",
         )
 
     bot.log_report_summary(reports)

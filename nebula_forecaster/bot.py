@@ -38,6 +38,7 @@ from nebula_forecaster.aggregation import (
     aggregate_multiple_choice,
     aggregate_numeric_cdfs,
     canonicalize_option_list,
+    clamp_percentiles_to_question,
     fallback_parse_binary,
     fallback_parse_date_percentiles,
     fallback_parse_multiple_choice,
@@ -406,6 +407,7 @@ class NebulaForecaster(ForecastBot):
 
         if not percentiles:
             raise ValueError(f"Could not parse numeric percentiles from {slot_name} output.")
+        percentiles = clamp_percentiles_to_question(percentiles, question)
         dist = NumericDistribution.from_question(percentiles, question, standardize_cdf=True)
         return ReasonedPrediction(prediction_value=dist, reasoning=reasoning)
 
@@ -442,6 +444,7 @@ class NebulaForecaster(ForecastBot):
 
         if not percentiles:
             raise ValueError(f"Could not parse date percentiles from {slot_name} output.")
+        percentiles = clamp_percentiles_to_question(percentiles, question)
         dist = NumericDistribution.from_question(percentiles, question, standardize_cdf=True)
         return ReasonedPrediction(prediction_value=dist, reasoning=reasoning)
 

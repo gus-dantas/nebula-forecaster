@@ -65,6 +65,18 @@ FINANCE_SERIES_PATTERNS: tuple[tuple[str, str, str], ...] = (
     (r"\b(solana|sol/usd|sol-usd)\b", "SOL-USD", "Solana (SOL-USD)"),
     (r"\b(eur/usd|eurusd|euro\s+to\s+dollar)\b", "EURUSD=X", "EUR/USD"),
     (r"\b(usd/jpy|usdjpy|dollar\s+to\s+yen)\b", "JPY=X", "USD/JPY"),
+    (r"\b(nvidia|nvda)\b", "NVDA", "NVIDIA Corp (NVDA)"),
+    (r"\b(microsoft|msft)\b", "MSFT", "Microsoft Corp (MSFT)"),
+    (r"\b(apple|aapl)\b", "AAPL", "Apple Inc (AAPL)"),
+    (r"\b(alphabet|google\s+stock|googl?)\b", "GOOGL", "Alphabet Inc (GOOGL)"),
+    (r"\b(amazon|amzn)\b", "AMZN", "Amazon.com Inc (AMZN)"),
+    (r"\b(meta\s+platforms|meta\s+stock)\b", "META", "Meta Platforms (META)"),
+    (r"\b(tesla|tsla)\b", "TSLA", "Tesla Inc (TSLA)"),
+)
+
+FRED_KEYWORD_PATTERNS: tuple[tuple[str, str], ...] = (
+    (r"high\s+yield\s+option[\-\s]*adjusted\s+spread|ice\s+bofa\s+us\s+high\s+yield", "BAMLH0A0HYM2"),
+    (r"effective\s+federal\s+funds\s+rate", "DFF"),
 )
 
 SKIP_HOSTS = {
@@ -487,14 +499,18 @@ async def fetch_quant_anchor(question: MetaculusQuestion) -> str:
 
     anchors: list[str] = []
     async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
-        fred_ids = list(dict.fromkeys(FRED_REGEX.findall(combined)))[:2]
-        for fid in fred_ids:
+        fred_ids = list(dict.fromkeys(FRED_REGEX.findall(combined)))
+        for pattern, fid in FRED_KEYWORD_PATTERNS:
+            if fid not in fred_ids and re.search(pattern, combined, flags=re.I):
+                fred_ids.append(fid)
+        for fid in fred_ids[:2]:
             block = await _fetch_fred_series(client, fid)
             if block:
                 anchors.append(block)
 
         if isinstance(question, NumericQuestion) or any(
-            word in combined.lower() for word in ("price", "close", "yield", "futures", "index")
+            word in combined.lower()
+            for word in ("price", "close", "yield", "futures", "index", "stock", "return")
         ):
             for pattern, symbol, label in FINANCE_SERIES_PATTERNS:
                 if re.search(pattern, combined, flags=re.I):

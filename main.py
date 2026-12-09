@@ -7,9 +7,11 @@ import asyncio
 import logging
 import os
 import sys
+from datetime import UTC, datetime
 from typing import Literal
 
 import dotenv
+import httpx
 from forecasting_tools import MetaculusClient, MonetaryCostManager
 
 from nebula_forecaster.bot import NebulaForecaster
@@ -27,6 +29,48 @@ RunMode = Literal[
     "test_questions",
     "metaculus_cup",
 ]
+
+
+def _discover_active_tournaments(client: MetaculusClient) -> list[int | str]:
+    """Return active bot-eligible FutureEval, MiniBench, and Market Pulse tournaments."""
+    tournaments: list[int | str] = [
+        client.CURRENT_AI_COMPETITION_ID,
+        client.CURRENT_MINIBENCH_ID,
+        client.CURRENT_MARKET_PULSE_ID,
+    ]
+    seen_slugs: set[str] = {str(t).lower() for t in tournaments}
+    if client.CURRENT_AI_COMPETITION_ID == 33121:
+        seen_slugs.add("fall-futureeval-2026")
+
+    token = os.getenv("METACULUS_TOKEN", "").strip()
+    if not token:
+        return tournaments
+    try:
+        resp = httpx.get(
+            "https://www.metaculus.com/api/projects/tournaments/",
+            headers={"Authorization": f"Token {token}"},
+            timeout=15.0,
+        )
+        if resp.status_code == 200:
+            now_iso = datetime.now(UTC).isoformat()
+            for item in resp.json():
+                slug = str(item.get("slug") or "").strip()
+                fend = str(item.get("forecasting_end_date") or "")
+                bots = str(item.get("bot_leaderboard_status") or "")
+                if not slug or slug.lower() in seen_slugs:
+                    continue
+                if fend and fend < now_iso:
+                    continue
+                if (
+                    ("futureeval" in slug.lower() and bots == "bots_only")
+                    or ("market-pulse" in slug.lower() and bots == "include")
+                    or ("minibench" in slug.lower())
+                ):
+                    tournaments.append(slug)
+                    seen_slugs.add(slug.lower())
+    except Exception as exc:
+        logger.debug("Tournament auto-discovery skipped: %s", exc)
+    return tournaments
 
 
 def _check_required_env(dry_run: bool) -> None:
@@ -82,11 +126,7 @@ async def _run(args: argparse.Namespace) -> int:
             bot.skip_previously_forecasted_questions = False
             reports = await bot.forecast_questions(questions, return_exceptions=True)
         elif args.mode == "tournament":
-            tournaments: list[int | str] = [
-                client.CURRENT_AI_COMPETITION_ID,
-                client.CURRENT_MINIBENCH_ID,
-                client.CURRENT_MARKET_PULSE_ID,
-            ]
+            tournaments = _discover_active_tournaments(client)
             for tid in tournaments:
                 logger.info("Checking tournament %s...", tid)
                 batch = await bot.forecast_on_tournament(tid, return_exceptions=True)

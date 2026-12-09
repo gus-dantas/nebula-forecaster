@@ -54,6 +54,7 @@ def build_research_prompt(question: MetaculusQuestion, local_context: str) -> st
         5. Key upcoming catalysts & dates before the resolution deadline.
 
         Keep your brief concise, factual, dated, and strictly grounded in verifiable sources.
+        Do NOT search metaculus.com or cite Metaculus community predictions.
 
         Question:
         {question.question_text}

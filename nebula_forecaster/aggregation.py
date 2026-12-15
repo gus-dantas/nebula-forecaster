@@ -17,6 +17,36 @@ from forecasting_tools import (
     PredictedOption,
     PredictedOptionList,
 )
+from pydantic import BaseModel
+
+
+class RawOption(BaseModel):
+    """Option probability as written by a model, before any sum validation."""
+
+    option_name: str
+    probability: float
+
+
+class RawOptionList(BaseModel):
+    """Lenient twin of PredictedOptionList: no 'sum must be ~1' validator.
+
+    forecasting_tools rejects lists whose probabilities sum outside [0.99, 1.01], which
+    dropped whole ensemble members over rounding (e.g. a sum of 0.83). We parse into this
+    model and let canonicalize_option_list renormalize instead.
+    """
+
+    predicted_options: list[RawOption]
+
+
+def raw_option_sum(raw_list: RawOptionList | PredictedOptionList) -> float:
+    """Sum of parsed probabilities after converting percent-style values (e.g. 35 -> 0.35)."""
+    total = 0.0
+    for item in raw_list.predicted_options:
+        p = float(item.probability)
+        if 1.0 < p <= 100.0:
+            p /= 100.0
+        total += max(0.0, min(1.0, p))
+    return total
 
 
 def _logit(p: float) -> float:
@@ -73,7 +103,7 @@ def _normalize_label(label: str) -> str:
 
 
 def canonicalize_option_list(
-    raw_list: PredictedOptionList,
+    raw_list: PredictedOptionList | RawOptionList,
     canonical_options: Sequence[str],
     prob_floor: float = 0.005,
 ) -> PredictedOptionList:
@@ -419,7 +449,7 @@ def fallback_parse_multiple_choice(
     text: str, canonical_options: Sequence[str]
 ) -> PredictedOptionList | None:
     """Deterministic regex fallback for multiple-choice probability blocks."""
-    extracted: list[PredictedOption] = []
+    extracted: list[RawOption] = []
     for opt in canonical_options:
         escaped = re.escape(opt)
         m = re.findall(
@@ -431,7 +461,10 @@ def fallback_parse_multiple_choice(
             val = float(m[-1])
             if val > 1.0:
                 val /= 100.0
-            extracted.append(PredictedOption(option_name=opt, probability=max(0.0, min(1.0, val))))
+            extracted.append(RawOption(option_name=opt, probability=max(0.0, min(1.0, val))))
     if len(extracted) < max(2, len(canonical_options) // 2):
         return None
-    return canonicalize_option_list(PredictedOptionList(predicted_options=extracted), canonical_options)
+    raw = RawOptionList(predicted_options=extracted)
+    if not 0.5 <= raw_option_sum(raw) <= 1.5:
+        return None
+    return canonicalize_option_list(raw, canonical_options)

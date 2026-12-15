@@ -71,8 +71,12 @@ PROFILES: dict[BudgetProfile, tuple[ModelSlot, ...]] = {
             name="google_neon",
             family="google",
             model="openrouter/google/gemini-4-neon",
-            reasoning_effort="high",
+            # Gemini 4 Neon at effort "high" spent the whole 8000-token cap on hidden
+            # reasoning and returned empty/truncated answers (~27% member loss, paid anyway).
+            # Medium effort with a 16k cap measured 3.7k reasoning + full answer for $0.08.
+            reasoning_effort="medium",
             weight=1.0,
+            max_tokens=16000,
         ),
     ),
     # ~$0.09/question for smoke tests or tight-budget runs
@@ -119,8 +123,12 @@ PROFILES: dict[BudgetProfile, tuple[ModelSlot, ...]] = {
             name="google_neon",
             family="google",
             model="openrouter/google/gemini-4-neon",
-            reasoning_effort="high",
+            # Gemini 4 Neon at effort "high" spent the whole 8000-token cap on hidden
+            # reasoning and returned empty/truncated answers (~27% member loss, paid anyway).
+            # Medium effort with a 16k cap measured 3.7k reasoning + full answer for $0.08.
+            reasoning_effort="medium",
             weight=1.0,
+            max_tokens=16000,
         ),
     ),
 }

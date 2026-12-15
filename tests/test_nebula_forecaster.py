@@ -365,3 +365,128 @@ def test_clamp_percentiles_handles_far_out_of_bounds_date() -> None:
     base_past_max = max(pt.percentile for pt in dist.get_cdf() if pt.value <= ts_2025)
     agg_past_max = max(pt.percentile for pt in cdf if pt.value <= ts_2025)
     assert agg_past_max <= base_past_max + 0.005
+
+
+def _no_local_sources():
+    return (
+        patch("nebula_forecaster.research.fetch_resolution_urls", AsyncMock(return_value="")),
+        patch("nebula_forecaster.research.fetch_prediction_markets", AsyncMock(return_value="")),
+        patch("nebula_forecaster.research.fetch_quant_anchor", AsyncMock(return_value="")),
+    )
+
+
+def test_neon_slots_leave_room_for_the_answer() -> None:
+    # Regression: effort "high" + 8000 cap made Gemini 4 Neon spend every token on reasoning.
+    for profile in ("balanced", "frontier"):
+        neon = next(s for s in build_config(profile=profile).ensemble if s.name == "google_neon")
+        assert neon.reasoning_effort == "medium"
+        assert neon.max_tokens >= 16000
+
+
+def test_lenient_mc_list_renormalizes_off_sum_instead_of_failing() -> None:
+    from nebula_forecaster.aggregation import RawOption, RawOptionList, raw_option_sum
+
+    raw = RawOptionList(
+        predicted_options=[
+            RawOption(option_name="Anthropic", probability=0.40),
+            RawOption(option_name="Google", probability=0.23),
+            RawOption(option_name="OpenAI", probability=0.15),
+            RawOption(option_name="Other", probability=0.05),
+        ]
+    )  # sums to 0.83: PredictedOptionList would raise here
+    assert raw_option_sum(raw) == pytest.approx(0.83)
+    out = canonicalize_option_list(raw, ["Anthropic", "Google", "OpenAI", "Other"])
+    probs = {o.option_name: o.probability for o in out.predicted_options}
+    assert sum(probs.values()) == pytest.approx(1.0)
+    assert probs["Anthropic"] == pytest.approx(0.40 / 0.83, rel=1e-3)
+
+
+def test_fallback_mc_rejects_nonsense_sums() -> None:
+    assert (
+        fallback_parse_multiple_choice("Anthropic: 90%\nGoogle: 90%\nOpenAI: 90%", ["Anthropic", "Google", "OpenAI"])
+        is None
+    )
+
+
+async def test_bot_mc_member_survives_off_sum_parser_output(tmp_path) -> None:
+    from nebula_forecaster.aggregation import RawOption, RawOptionList
+
+    config = build_config(profile="eco")
+    config = config.__class__(**{**config.__dict__, "captures_path": str(tmp_path / "cap3.jsonl")})
+    bot = NebulaForecaster(config=config, publish_reports_to_metaculus=False)
+    bot._researcher_llm.invoke = AsyncMock(return_value="Brief.")  # type: ignore[method-assign]
+    for llm in bot._slot_llms.values():
+        llm.invoke = AsyncMock(return_value="Long reasoning without a clean final block.")  # type: ignore[method-assign]
+    parsed = RawOptionList(
+        predicted_options=[
+            RawOption(option_name="Anthropic", probability=0.46),
+            RawOption(option_name="Google", probability=0.23),
+            RawOption(option_name="OpenAI", probability=0.14),
+            RawOption(option_name="Other", probability=0.0),
+        ]
+    )
+    a, b, c = _no_local_sources()
+    with a, b, c, patch("nebula_forecaster.bot.structure_output", AsyncMock(return_value=parsed)):
+        report = await bot.forecast_question(_make_mc_question())
+    assert report.errors == []
+    probs = {o.option_name: o.probability for o in report.prediction.predicted_options}
+    assert sum(probs.values()) == pytest.approx(1.0)
+    assert probs["Anthropic"] > probs["Google"] > probs["OpenAI"] > probs["Other"] > 0
+
+
+async def test_bot_numeric_single_percentile_parse_falls_back_to_regex(tmp_path) -> None:
+    config = build_config(profile="eco")
+    config = config.__class__(**{**config.__dict__, "captures_path": str(tmp_path / "cap4.jsonl")})
+    bot = NebulaForecaster(config=config, publish_reports_to_metaculus=False)
+    bot._researcher_llm.invoke = AsyncMock(return_value="Brief.")  # type: ignore[method-assign]
+    for llm in bot._slot_llms.values():
+        llm.invoke = AsyncMock(  # type: ignore[method-assign]
+            return_value=(
+                "Percentile 10: 5600\nPercentile 20: 5800\nPercentile 40: 6000\n"
+                "Percentile 60: 6200\nPercentile 80: 6400\nPercentile 90: 6600"
+            )
+        )
+    one = [Percentile(percentile=0.5, value=6000.0)]
+    a, b, c = _no_local_sources()
+    with a, b, c, patch("nebula_forecaster.bot.structure_output", AsyncMock(return_value=one)):
+        report = await bot.forecast_question(_make_numeric_question())
+    assert report.errors == []
+    assert len(report.prediction.get_cdf()) > 50
+
+
+async def test_bot_empty_member_answer_is_dropped_without_parser_call(tmp_path) -> None:
+    config = build_config(profile="eco")
+    config = config.__class__(**{**config.__dict__, "captures_path": str(tmp_path / "cap5.jsonl")})
+    bot = NebulaForecaster(config=config, publish_reports_to_metaculus=False)
+    bot._researcher_llm.invoke = AsyncMock(return_value="Brief.")  # type: ignore[method-assign]
+    slots = list(bot._slot_llms.values())
+    for llm in slots[:-1]:
+        llm.invoke = AsyncMock(return_value="Final Probability: 30%")  # type: ignore[method-assign]
+    slots[-1].invoke = AsyncMock(return_value="")  # type: ignore[method-assign]
+    parser = AsyncMock(side_effect=RuntimeError("Force regex fallback"))
+    a, b, c = _no_local_sources()
+    with a, b, c, patch("nebula_forecaster.bot.structure_output", parser):
+        report = await bot.forecast_question(_make_binary_question())
+    assert len(report.errors) == 1 and "empty answer" in report.errors[0]
+    assert parser.await_count == len(slots) - 1
+    assert report.prediction == pytest.approx(0.30, abs=0.01)
+
+
+async def test_research_keeps_asknews_when_resolution_page_is_long() -> None:
+    from nebula_forecaster.research import run_research_pipeline
+
+    config = build_config(profile="eco")
+    researcher = AsyncMock()
+    researcher.invoke = AsyncMock(return_value="Synthesis.")
+    fake_news = AsyncMock(return_value="ASKNEWS_MARKER headline about the question")
+    with (
+        patch("nebula_forecaster.research.fetch_resolution_urls", AsyncMock(return_value="R" * 20000)),
+        patch("nebula_forecaster.research.fetch_prediction_markets", AsyncMock(return_value="")),
+        patch("nebula_forecaster.research.fetch_quant_anchor", AsyncMock(return_value="")),
+        patch("nebula_forecaster.research.has_asknews_credentials", return_value=True),
+        patch("nebula_forecaster.research.AskNewsSearcher") as searcher_cls,
+    ):
+        searcher_cls.return_value.get_formatted_news_async = fake_news
+        await run_research_pipeline(_make_binary_question(), config, researcher)
+    prompt = researcher.invoke.await_args.args[0]
+    assert "ASKNEWS_MARKER" in prompt

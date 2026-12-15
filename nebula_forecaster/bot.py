@@ -34,6 +34,7 @@ from forecasting_tools import (
 from forecasting_tools.data_models.forecast_report import ResearchWithPredictions
 
 from nebula_forecaster.aggregation import (
+    RawOptionList,
     aggregate_binary,
     aggregate_multiple_choice,
     aggregate_numeric_cdfs,
@@ -43,6 +44,7 @@ from nebula_forecaster.aggregation import (
     fallback_parse_date_percentiles,
     fallback_parse_multiple_choice,
     fallback_parse_numeric_percentiles,
+    raw_option_sum,
 )
 from nebula_forecaster.config import BotConfig, ModelSlot
 from nebula_forecaster.prompts import (
@@ -58,6 +60,17 @@ logger = logging.getLogger(__name__)
 _ACTIVE_SLOT: contextvars.ContextVar[ModelSlot | None] = contextvars.ContextVar(
     "nebula_active_slot", default=None
 )
+
+
+# A usable distribution needs several percentiles; one or two means the parser
+# grabbed a stray number from a truncated answer.
+MIN_PARSED_PERCENTILES = 3
+
+
+def _require_answer_text(reasoning: str | None, slot_name: str) -> None:
+    """Fail fast (and skip the paid parser call) when a model returned no answer text."""
+    if not reasoning or not reasoning.strip():
+        raise ValueError(f"{slot_name} returned an empty answer (likely token cap hit during reasoning).")
 
 
 def _make_general_llm(
@@ -322,6 +335,7 @@ class NebulaForecaster(ForecastBot):
         slot_name, llm = self._active_forecaster_llm()
         prompt = build_binary_prompt(question, research)
         reasoning = await llm.invoke(prompt)
+        _require_answer_text(reasoning, slot_name)
 
         prob: float | None = None
         try:
@@ -349,6 +363,7 @@ class NebulaForecaster(ForecastBot):
         slot_name, llm = self._active_forecaster_llm()
         prompt = build_multiple_choice_prompt(question, research)
         reasoning = await llm.invoke(prompt)
+        _require_answer_text(reasoning, slot_name)
 
         parsed_list: PredictedOptionList | None = None
         parsing_instructions = clean_indents(
@@ -359,13 +374,16 @@ class NebulaForecaster(ForecastBot):
             """
         )
         try:
-            raw_list: PredictedOptionList = await structure_output(
+            raw_list: RawOptionList = await structure_output(
                 text_to_structure=reasoning,
-                output_type=PredictedOptionList,
+                output_type=RawOptionList,
                 model=self._parser_llm,
                 num_validation_samples=1,
                 additional_instructions=parsing_instructions,
             )
+            raw_sum = raw_option_sum(raw_list)
+            if not 0.5 <= raw_sum <= 1.5:
+                raise ValueError(f"Parsed option probabilities sum to {raw_sum:.2f}; output looks broken.")
             parsed_list = canonicalize_option_list(
                 raw_list, question.options, prob_floor=self.bot_config.mc_prob_floor
             )
@@ -384,6 +402,7 @@ class NebulaForecaster(ForecastBot):
         lower_msg, upper_msg = self._bound_messages(question)
         prompt = build_numeric_prompt(question, research, lower_msg, upper_msg)
         reasoning = await llm.invoke(prompt)
+        _require_answer_text(reasoning, slot_name)
 
         percentiles: list[Percentile] | None = None
         parsing_instructions = clean_indents(
@@ -401,6 +420,8 @@ class NebulaForecaster(ForecastBot):
                 num_validation_samples=1,
                 additional_instructions=parsing_instructions,
             )
+            if len(percentiles) < MIN_PARSED_PERCENTILES:
+                raise ValueError(f"parser returned only {len(percentiles)} percentile(s)")
         except Exception as exc:
             logger.warning("Structured numeric parse failed for %s: %s; using regex.", slot_name, exc)
             percentiles = fallback_parse_numeric_percentiles(reasoning)
@@ -418,6 +439,7 @@ class NebulaForecaster(ForecastBot):
         lower_msg, upper_msg = self._bound_messages(question)
         prompt = build_date_prompt(question, research, lower_msg, upper_msg)
         reasoning = await llm.invoke(prompt)
+        _require_answer_text(reasoning, slot_name)
 
         percentiles: list[Percentile] | None = None
         parsing_instructions = clean_indents(
@@ -438,6 +460,8 @@ class NebulaForecaster(ForecastBot):
                 Percentile(percentile=dp.percentile, value=dp.value.timestamp())
                 for dp in date_percentiles
             ]
+            if len(percentiles) < MIN_PARSED_PERCENTILES:
+                raise ValueError(f"parser returned only {len(percentiles)} percentile(s)")
         except Exception as exc:
             logger.warning("Structured date parse failed for %s: %s; using regex.", slot_name, exc)
             percentiles = fallback_parse_date_percentiles(reasoning)

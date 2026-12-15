@@ -523,6 +523,14 @@ async def fetch_quant_anchor(question: MetaculusQuestion) -> str:
     return "\n\n".join(anchors)
 
 
+LOCAL_CONTEXT_BUDGETS: dict[str, int] = {
+    "quant": 1500,
+    "markets": 1500,
+    "resolution": 2500,
+    "asknews": 4000,
+}
+
+
 async def run_research_pipeline(
     question: MetaculusQuestion,
     config: BotConfig,
@@ -551,12 +559,19 @@ async def run_research_pipeline(
             elif isinstance(res, Exception):
                 logger.warning("Research source %s failed: %s", k, res)
 
+    # Per-source budgets: a long resolution page used to fill the whole shared 6500-char
+    # window, so AskNews (listed last) was silently cut off before the researcher saw it.
     local_sections = [
-        local_results[k]
+        local_results[k][:LOCAL_CONTEXT_BUDGETS[k]]
         for k in ("quant", "markets", "resolution", "asknews")
         if k in local_results
     ]
-    local_context = "\n\n".join(local_sections)[:6500]
+    local_context = "\n\n".join(local_sections)
+    logger.info(
+        "Research sources for post %s: %s",
+        question.id_of_post,
+        ", ".join(f"{k}={len(v)}ch" for k, v in local_results.items()) or "none",
+    )
 
     online_synthesis = ""
     prompt = build_research_prompt(question, local_context)

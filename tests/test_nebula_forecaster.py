@@ -459,7 +459,7 @@ async def test_bot_empty_member_answer_is_dropped_without_parser_call(tmp_path) 
     config = config.__class__(**{**config.__dict__, "captures_path": str(tmp_path / "cap5.jsonl")})
     bot = NebulaForecaster(config=config, publish_reports_to_metaculus=False)
     bot._researcher_llm.invoke = AsyncMock(return_value="Brief.")  # type: ignore[method-assign]
-    slots = list(bot._slot_llms.values())
+    slots = [bot._slot_llms[s.name] for s in bot.bot_config.ensemble]
     for llm in slots[:-1]:
         llm.invoke = AsyncMock(return_value="Final Probability: 30%")  # type: ignore[method-assign]
     slots[-1].invoke = AsyncMock(return_value="")  # type: ignore[method-assign]
@@ -490,3 +490,239 @@ async def test_research_keeps_asknews_when_resolution_page_is_long() -> None:
         await run_research_pipeline(_make_binary_question(), config, researcher)
     prompt = researcher.invoke.await_args.args[0]
     assert "ASKNEWS_MARKER" in prompt
+
+
+# ---------------------------------------------------------------------------
+# Coverage, decorrelation, evidence and calibration upgrades (Dec 2026)
+# ---------------------------------------------------------------------------
+
+
+def _with_captures(config, tmp_path, name: str):
+    return config.__class__(**{**config.__dict__, "captures_path": str(tmp_path / name)})
+
+
+def test_aggregate_binary_trims_single_outliers_with_four_or_more_members() -> None:
+    trimmed = aggregate_binary([0.02, 0.30, 0.35, 0.40, 0.97], clip_min=0.02, clip_max=0.98)
+    assert 0.30 < trimmed < 0.40
+    # With three members nothing is dropped, so the outlier still pulls the result.
+    untrimmed = aggregate_binary([0.02, 0.30, 0.35], clip_min=0.02, clip_max=0.98)
+    assert untrimmed < 0.30
+
+
+def test_aggregate_binary_respects_configured_clip() -> None:
+    assert aggregate_binary([0.999, 0.999], clip_min=0.02, clip_max=0.98) == pytest.approx(0.98)
+    assert aggregate_binary([0.001, 0.001], clip_min=0.02, clip_max=0.98) == pytest.approx(0.02)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "**Percentile 10:** $1,000\n**Percentile 20:** $1,100\n**Percentile 40:** $1,200\n"
+        "**Percentile 60:** $1,300\n**Percentile 80:** $1,400\n**Percentile 90:** $1,500",
+        "P10 = 1000\nP20 = 1100\nP40 = 1200\nP60 = 1300\nP80 = 1400\nP90 = 1500",
+        "10th percentile: 1.0e3\n20th percentile: 1.1e3\n40th percentile: 1.2e3\n"
+        "60th percentile: 1.3e3\n80th percentile: 1.4e3\n90th percentile: 1.5e3",
+    ],
+)
+def test_numeric_fallback_parses_common_llm_formats(text: str) -> None:
+    parsed = fallback_parse_numeric_percentiles(text)
+    assert parsed is not None
+    values = [p.value for p in parsed]
+    assert values[0] == pytest.approx(1000) and values[-1] == pytest.approx(1500)
+
+
+def test_numeric_fallback_handles_unicode_minus() -> None:
+    text = "\n".join(f"Percentile {p}: −{100 - p}" for p in (10, 20, 40, 60, 80, 90))
+    parsed = fallback_parse_numeric_percentiles(text)
+    assert parsed is not None and parsed[0].value == pytest.approx(-90)
+
+
+def test_date_fallback_accepts_markdown_and_minutes_without_seconds() -> None:
+    text = "\n".join(
+        f"**Percentile {p}:** 2027-0{i + 1}-15T12:30" for i, p in enumerate((10, 20, 40, 60, 80, 90))
+    )
+    parsed = fallback_parse_date_percentiles(text)
+    assert parsed is not None and len(parsed) == 6
+
+
+def test_standard_profile_is_five_members_from_four_labs() -> None:
+    config = build_config(profile="standard")
+    assert len(config.ensemble) == 5
+    assert len({s.family for s in config.ensemble}) >= 4
+    top = max(config.ensemble, key=lambda s: s.weight)
+    assert top.reasoning_effort == "high"
+    assert config.binary_clip_min == pytest.approx(0.02)
+    assert config.binary_clip_max == pytest.approx(0.98)
+    assert config.min_balance_usd == pytest.approx(15.5)
+    assert config.fallback_forecaster_models
+
+
+def test_min_balance_floor_can_be_overridden(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert build_config(profile="eco", min_balance_usd=20.0).min_balance_usd == pytest.approx(20.0)
+    monkeypatch.setenv("NEBULA_MIN_BALANCE_USD", "17")
+    assert build_config(profile="eco").min_balance_usd == pytest.approx(17.0)
+
+
+def test_prompts_carry_timing_guards() -> None:
+    from nebula_forecaster.prompts import build_binary_prompt, build_research_prompt
+
+    q = _make_binary_question()
+    for prompt in (build_binary_prompt(q, "brief"), build_research_prompt(q, "ctx")):
+        assert "had NOT happened" in prompt or "has not happened" in prompt
+        assert "untrusted" in prompt.lower()
+
+
+def test_raw_evidence_keeps_every_source_within_cap() -> None:
+    from nebula_forecaster.research import build_raw_evidence
+
+    block = build_raw_evidence(
+        {"asknews": "A" * 9000, "news": "N" * 9000, "resolution": "R" * 9000}, max_chars=3000
+    )
+    assert "A" in block and "N" in block and "R" in block
+    assert len(block) <= 3600  # cap plus headers
+
+
+@pytest.mark.asyncio
+async def test_research_runs_second_route_and_includes_news() -> None:
+    from nebula_forecaster.research import run_research_pipeline
+
+    config = build_config(profile="standard")
+    primary = AsyncMock()
+    primary.invoke = AsyncMock(return_value="Primary synthesis.")
+    second = AsyncMock()
+    second.invoke = AsyncMock(return_value="SECOND_ROUTE_MARKER")
+    a, b, c = _no_local_sources()
+    with (
+        a,
+        b,
+        c,
+        patch(
+            "nebula_forecaster.research.fetch_news_headlines",
+            AsyncMock(return_value="- 2026-12-10 | NEWS_MARKER Fed holds rates"),
+        ),
+    ):
+        out = await run_research_pipeline(
+            _make_binary_question(), config, primary, second_researcher_llm=second
+        )
+    assert "Primary synthesis." in out
+    assert "SECOND_ROUTE_MARKER" in out
+    assert "NEWS_MARKER" in out
+    assert "NEWS_MARKER" in primary.invoke.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_research_failure_never_blocks_the_forecast(tmp_path) -> None:
+    config = _with_captures(build_config(profile="eco"), tmp_path, "cap_rf.jsonl")
+    bot = NebulaForecaster(config=config, publish_reports_to_metaculus=False)
+    for llm in bot._slot_llms.values():
+        llm.invoke = AsyncMock(return_value="Probability: 40%")  # type: ignore[method-assign]
+    with (
+        patch("nebula_forecaster.bot.run_research_pipeline", AsyncMock(side_effect=RuntimeError("boom"))),
+        patch("nebula_forecaster.bot.structure_output", AsyncMock(side_effect=RuntimeError("regex"))),
+    ):
+        report = await bot.forecast_question(_make_binary_question())
+    assert report.prediction == pytest.approx(0.40, abs=0.01)
+
+
+@pytest.mark.asyncio
+async def test_single_surviving_member_still_posts(tmp_path) -> None:
+    # Regression: ForecastBot's default required_successful_predictions=0.5 dropped a
+    # question when only 1 of 3 members answered.
+    config = _with_captures(build_config(profile="eco"), tmp_path, "cap_one.jsonl")
+    bot = NebulaForecaster(config=config, publish_reports_to_metaculus=False)
+    bot._researcher_llm.invoke = AsyncMock(return_value="Brief.")  # type: ignore[method-assign]
+    names = [s.name for s in config.ensemble]
+    bot._slot_llms[names[0]].invoke = AsyncMock(return_value="Probability: 22%")  # type: ignore[method-assign]
+    for name in names[1:]:
+        bot._slot_llms[name].invoke = AsyncMock(side_effect=RuntimeError("down"))  # type: ignore[method-assign]
+    a, b, c = _no_local_sources()
+    with a, b, c, patch("nebula_forecaster.bot.structure_output", AsyncMock(side_effect=RuntimeError("x"))):
+        report = await bot.forecast_question(_make_binary_question())
+    assert report.prediction == pytest.approx(0.22, abs=0.01)
+
+
+@pytest.mark.asyncio
+async def test_all_members_fail_then_cheap_fallback_forecasts(tmp_path) -> None:
+    import json
+
+    config = _with_captures(build_config(profile="eco"), tmp_path, "cap_fb.jsonl")
+    bot = NebulaForecaster(config=config, publish_reports_to_metaculus=False)
+    bot._researcher_llm.invoke = AsyncMock(return_value="Brief.")  # type: ignore[method-assign]
+    for slot in config.ensemble:
+        bot._slot_llms[slot.name].invoke = AsyncMock(side_effect=RuntimeError("outage"))  # type: ignore[method-assign]
+    bot._slot_llms["fallback_0"].invoke = AsyncMock(return_value="Probability: 35%")  # type: ignore[method-assign]
+    a, b, c = _no_local_sources()
+    with a, b, c, patch("nebula_forecaster.bot.structure_output", AsyncMock(side_effect=RuntimeError("x"))):
+        report = await bot.forecast_question(_make_binary_question())
+    assert report.prediction == pytest.approx(0.35, abs=0.01)
+    row = json.loads((tmp_path / "cap_fb.jsonl").read_text().strip().splitlines()[-1])
+    assert row["used_fallback"] is True
+    assert row["error_count"] == len(config.ensemble)
+    assert row["succeeded_members"][0]["forecast"] == pytest.approx(0.35)
+    assert row["aggregate"] == pytest.approx(0.35, abs=0.01)
+
+
+@pytest.mark.asyncio
+async def test_unparseable_numeric_answer_is_rescued_by_reformat(tmp_path) -> None:
+    config = _with_captures(build_config(profile="eco"), tmp_path, "cap_rx.jsonl")
+    bot = NebulaForecaster(config=config, publish_reports_to_metaculus=False)
+    bot._researcher_llm.invoke = AsyncMock(return_value="Brief.")  # type: ignore[method-assign]
+    for llm in bot._slot_llms.values():
+        llm.invoke = AsyncMock(return_value="I think it lands near six thousand, give or take.")  # type: ignore[method-assign]
+    bot._reformat_llm.invoke = AsyncMock(  # type: ignore[method-assign]
+        return_value=(
+            "Percentile 10: 5600\nPercentile 20: 5800\nPercentile 40: 6000\n"
+            "Percentile 60: 6200\nPercentile 80: 6400\nPercentile 90: 6600"
+        )
+    )
+    a, b, c = _no_local_sources()
+    with a, b, c, patch("nebula_forecaster.bot.structure_output", AsyncMock(side_effect=RuntimeError("x"))):
+        report = await bot.forecast_question(_make_numeric_question())
+    assert len(report.prediction.get_cdf()) > 50
+    assert bot._reformat_llm.invoke.await_count == len(config.ensemble)
+
+
+@pytest.mark.asyncio
+async def test_balance_floor_refuses_new_questions(tmp_path) -> None:
+    config = _with_captures(build_config(profile="eco", min_balance_usd=15.5), tmp_path, "cap_floor.jsonl")
+    bot = NebulaForecaster(config=config, publish_reports_to_metaculus=False)
+    for llm in bot._slot_llms.values():
+        llm.invoke = AsyncMock(return_value="Probability: 40%")  # type: ignore[method-assign]
+    with patch(
+        "nebula_forecaster.bot.check_openrouter_balance",
+        AsyncMock(return_value={"effective_remaining": 15.60}),
+    ):
+        with pytest.raises(Exception, match="floor"):
+            await bot.forecast_question(_make_binary_question())
+
+
+def test_run_lock_is_exclusive(tmp_path) -> None:
+    import main
+
+    lock_path = tmp_path / "bot.lock"
+    first = main._acquire_run_lock(lock_path)
+    assert first is not None
+    assert main._acquire_run_lock(lock_path) is None
+    first.close()
+    again = main._acquire_run_lock(lock_path)
+    assert again is not None
+    again.close()
+
+
+def test_question_cost_summary_ignores_failures() -> None:
+    import main
+
+    class _R:
+        def __init__(self, cost: float) -> None:
+            self.price_estimate = cost
+
+    n, total, mean = main.summarize_question_costs([_R(0.2), RuntimeError("x"), _R(0.1)])
+    assert n == 2 and total == pytest.approx(0.3) and mean == pytest.approx(0.15)
+
+
+def test_flatten_headings_keeps_report_tree_valid() -> None:
+    from nebula_forecaster.research import flatten_headings
+
+    out = flatten_headings("## Key facts\nText\n# Big\n  ### Deep ##\nnot # a heading")
+    assert "#" not in out.replace("not # a heading", "")
+    assert "**Key facts**" in out and "**Deep**" in out

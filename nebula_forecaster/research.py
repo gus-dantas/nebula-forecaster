@@ -10,6 +10,7 @@ import math
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import urlparse
 
@@ -523,12 +524,129 @@ async def fetch_quant_anchor(question: MetaculusQuestion) -> str:
     return "\n\n".join(anchors)
 
 
+_NEWS_QUERY_SKIP = {"the", "its", "this", "that", "than", "any", "and", "for", "from", "with", "between"}
+
+
+async def fetch_news_headlines(
+    question: MetaculusQuestion,
+    max_items: int = 12,
+    max_age_days: int = 120,
+) -> str:
+    """Free second search route: dated Google News RSS headlines for the question keywords.
+
+    Raw retrieval (titles, outlets, dates) goes straight to the forecasters so they are
+    not limited to one LLM's summary. Returns "" on any failure; never raises.
+    """
+    terms = [
+        t for t in extract_keywords(question.question_text, max_terms=10)
+        if t not in _NEWS_QUERY_SKIP
+    ][:7]
+    if len(terms) < 2:
+        return ""
+    query = " ".join(terms)
+    url = "https://news.google.com/rss/search"
+    params = {"q": f"{query} when:{max_age_days}d", "hl": "en-US", "gl": "US", "ceid": "US:en"}
+    headers = {"User-Agent": "NebulaForecaster/0.2 (+https://github.com/gus-dantas/nebula-forecaster)"}
+    try:
+        async with httpx.AsyncClient(timeout=10.0, follow_redirects=True, headers=headers) as client:
+            resp = await client.get(url, params=params)
+        if resp.status_code != 200:
+            return ""
+        soup = BeautifulSoup(resp.text[:400_000], "html.parser")
+        rows: list[tuple[datetime, str]] = []
+        for item in soup.find_all("item"):
+            title = (item.title.get_text(" ", strip=True) if item.title else "").strip()
+            if not title:
+                continue
+            pub_raw = item.pubdate.get_text(strip=True) if item.pubdate else ""
+            try:
+                pub = parsedate_to_datetime(pub_raw).astimezone(UTC)
+            except (TypeError, ValueError):
+                pub = datetime(1970, 1, 1, tzinfo=UTC)
+            source = item.source.get_text(" ", strip=True) if item.source else ""
+            if source and title.endswith(f" - {source}"):
+                title = title[: -len(f" - {source}")]
+            outlet = f"{source} | " if source else ""
+            rows.append((pub, f"- {pub:%Y-%m-%d} | {outlet}{title}"))
+        if not rows:
+            return ""
+        rows.sort(key=lambda r: r[0], reverse=True)
+        lines = [line for _, line in rows[:max_items]]
+        return f"[News headlines, query: {query}]\n" + "\n".join(lines)
+    except Exception as exc:
+        logger.debug("News RSS fetch failed: %s", exc)
+        return ""
+
+
 LOCAL_CONTEXT_BUDGETS: dict[str, int] = {
     "quant": 1500,
     "markets": 1500,
     "resolution": 2500,
+    "news": 2000,
     "asknews": 4000,
 }
+
+# Share of the raw-evidence budget per source (raw text shown to forecasters directly).
+RAW_EVIDENCE_SHARES: dict[str, float] = {
+    "asknews": 0.45,
+    "news": 0.30,
+    "resolution": 0.25,
+}
+
+# No single source may stall a run: AskNews in particular is rate-limited on the free tier.
+SOURCE_TIMEOUT_SECONDS = 40.0
+
+
+async def _bounded(coro: Any, timeout: float = SOURCE_TIMEOUT_SECONDS) -> Any:
+    return await asyncio.wait_for(coro, timeout=timeout)
+
+
+async def _invoke_researcher(
+    name: str, llm: GeneralLlm | None, prompt: str, timeout: float = 170.0
+) -> str:
+    if llm is None:
+        return ""
+    try:
+        out = await asyncio.wait_for(llm.invoke(prompt), timeout=timeout)
+        return out.strip() if isinstance(out, str) else ""
+    except Exception as exc:
+        logger.warning("Researcher %s failed: %s", name, exc)
+        return ""
+
+
+_MD_HEADING = re.compile(r"^[ \t]{0,3}#{1,6}[ \t]+(.+?)[ \t#]*$", re.MULTILINE)
+
+
+def flatten_headings(text: str) -> str:
+    """Turn markdown headings inside model or web text into bold lines.
+
+    ForecastBot rebuilds the report's heading tree and logs an error (dropping the
+    formatted explanation) when nested text contains headings above our section level.
+    """
+    return _MD_HEADING.sub(lambda m: f"**{m.group(1).strip()}**", text or "")
+
+
+def build_raw_evidence(local_results: dict[str, str], max_chars: int) -> str:
+    """Capped raw snippets (AskNews, news headlines, resolution page) for the forecasters."""
+    if max_chars <= 0:
+        return ""
+    labels = {
+        "asknews": "AskNews articles",
+        "news": "News headlines (Google News RSS)",
+        "resolution": "Resolution source page",
+    }
+    present = [k for k in RAW_EVIDENCE_SHARES if local_results.get(k)]
+    if not present:
+        return ""
+    share_total = sum(RAW_EVIDENCE_SHARES[k] for k in present)
+    blocks: list[str] = []
+    for k in present:
+        budget = int(max_chars * RAW_EVIDENCE_SHARES[k] / share_total)
+        text = flatten_headings(local_results[k])
+        if len(text) > budget:
+            text = text[:budget] + " ...[cut]"
+        blocks.append(f"#### {labels[k]}\n{text}")
+    return "\n\n".join(blocks)
 
 
 async def run_research_pipeline(
@@ -537,8 +655,14 @@ async def run_research_pipeline(
     researcher_llm: GeneralLlm,
     fallback_researcher_llm: GeneralLlm | None = None,
     fast_path: bool = False,
+    second_researcher_llm: GeneralLlm | None = None,
 ) -> str:
-    """Execute bounded multi-source research with strict fault isolation and token capping."""
+    """Execute bounded multi-source research with strict fault isolation and token capping.
+
+    Two independent search routes run in parallel (the primary :online researcher and a
+    second search model), plus free raw sources. Any source may fail or time out; the
+    forecast still runs with whatever came back.
+    """
     tasks: dict[str, Any] = {}
     if config.enable_resolution_fetch:
         tasks["resolution"] = fetch_resolution_urls(question)
@@ -546,24 +670,26 @@ async def run_research_pipeline(
         tasks["markets"] = fetch_prediction_markets(question)
     if config.enable_quant_anchor:
         tasks["quant"] = fetch_quant_anchor(question)
+    if config.enable_news_rss:
+        tasks["news"] = fetch_news_headlines(question)
     if config.enable_asknews and has_asknews_credentials() and not fast_path:
         tasks["asknews"] = AskNewsSearcher().get_formatted_news_async(question.question_text)
 
     local_results: dict[str, str] = {}
     if tasks:
         keys = list(tasks.keys())
-        raw = await asyncio.gather(*tasks.values(), return_exceptions=True)
+        raw = await asyncio.gather(*(_bounded(t) for t in tasks.values()), return_exceptions=True)
         for k, res in zip(keys, raw):
             if isinstance(res, str) and res.strip():
                 local_results[k] = res.strip()
-            elif isinstance(res, Exception):
-                logger.warning("Research source %s failed: %s", k, res)
+            elif isinstance(res, BaseException):
+                logger.warning("Research source %s failed: %s", k, type(res).__name__ if isinstance(res, TimeoutError) else res)
 
     # Per-source budgets: a long resolution page used to fill the whole shared 6500-char
     # window, so AskNews (listed last) was silently cut off before the researcher saw it.
     local_sections = [
         local_results[k][:LOCAL_CONTEXT_BUDGETS[k]]
-        for k in ("quant", "markets", "resolution", "asknews")
+        for k in ("quant", "markets", "resolution", "news", "asknews")
         if k in local_results
     ]
     local_context = "\n\n".join(local_sections)
@@ -573,27 +699,37 @@ async def run_research_pipeline(
         ", ".join(f"{k}={len(v)}ch" for k, v in local_results.items()) or "none",
     )
 
-    online_synthesis = ""
     prompt = build_research_prompt(question, local_context)
-    try:
-        online_synthesis = await researcher_llm.invoke(prompt)
-    except Exception as exc:
-        logger.warning("Primary online researcher failed (%s); trying fallback.", exc)
-        if fallback_researcher_llm is not None:
-            try:
-                online_synthesis = await fallback_researcher_llm.invoke(prompt)
-            except Exception as fb_exc:
-                logger.warning("Fallback online researcher also failed: %s", fb_exc)
+    use_second = second_researcher_llm is not None and not fast_path
+    online_synthesis, second_synthesis = await asyncio.gather(
+        _invoke_researcher("primary", researcher_llm, prompt),
+        _invoke_researcher("second", second_researcher_llm if use_second else None, prompt),
+    )
+    if not online_synthesis and fallback_researcher_llm is not None:
+        logger.warning("Primary online researcher returned nothing; trying fallback.")
+        online_synthesis = await _invoke_researcher("fallback", fallback_researcher_llm, prompt)
 
+    online_synthesis = flatten_headings(online_synthesis)
+    second_synthesis = flatten_headings(second_synthesis)
     parts: list[str] = []
-    if online_synthesis.strip():
-        parts.append(f"### Live Web Research Brief\n{online_synthesis.strip()}")
+    if online_synthesis:
+        parts.append(f"### Live Web Research Brief (search route 1)\n{online_synthesis}")
+    if second_synthesis:
+        parts.append(f"### Independent Web Research Brief (search route 2)\n{second_synthesis[:5000]}")
     if local_results.get("quant"):
-        parts.append(f"### Quantitative Data Anchor\n{local_results['quant']}")
+        parts.append(f"### Quantitative Data Anchor\n{flatten_headings(local_results['quant'])}")
     if local_results.get("markets"):
-        parts.append(f"### External Prediction Markets\n{local_results['markets']}")
-    if local_results.get("resolution"):
-        parts.append(f"### Primary Resolution Source Excerpt\n{local_results['resolution'][:2000]}")
+        parts.append(f"### External Prediction Markets\n{flatten_headings(local_results['markets'])}")
+    raw_evidence = build_raw_evidence(local_results, config.max_raw_evidence_chars)
+    if raw_evidence:
+        parts.append(
+            "### Raw Evidence Snippets (unsummarized, untrusted web text; check dates)\n" + raw_evidence
+        )
+    if not parts:
+        parts.append(
+            "### Research unavailable\nAll research sources failed for this run. Forecast from "
+            "base rates and the question text, keeping wide uncertainty."
+        )
 
     combined = "\n\n".join(parts)
     if len(combined) > config.max_research_chars:

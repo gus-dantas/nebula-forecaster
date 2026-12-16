@@ -1,0 +1,20 @@
+"""Keep the test suite offline and free: no LLM, balance, or news calls leave the machine."""
+
+from __future__ import annotations
+
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from forecasting_tools import GeneralLlm
+
+
+@pytest.fixture(autouse=True)
+def _offline(monkeypatch: pytest.MonkeyPatch):
+    for var in ("OPENROUTER_API_KEY", "ASKNEWS_API_KEY", "ASKNEWS_CLIENT_ID", "ASKNEWS_SECRET"):
+        monkeypatch.delenv(var, raising=False)
+    blocked = AsyncMock(side_effect=RuntimeError("network disabled in tests"))
+    with (
+        patch.object(GeneralLlm, "invoke", blocked),
+        patch("nebula_forecaster.research.fetch_news_headlines", AsyncMock(return_value="")),
+    ):
+        yield

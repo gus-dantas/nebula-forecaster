@@ -1,4 +1,4 @@
-"""NebulaForecaster: Decorrelated 3-lab ensemble subclass of Metaculus ForecastBot."""
+"""NebulaForecaster: decorrelated multi-lab ensemble subclass of Metaculus ForecastBot."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import asyncio
 import contextvars
 import json
 import logging
+import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,6 +22,7 @@ from forecasting_tools import (
     ForecastBot,
     GeneralLlm,
     MetaculusQuestion,
+    MonetaryCostManager,
     MultipleChoiceQuestion,
     NumericDistribution,
     NumericQuestion,
@@ -46,7 +48,7 @@ from nebula_forecaster.aggregation import (
     fallback_parse_numeric_percentiles,
     raw_option_sum,
 )
-from nebula_forecaster.config import BotConfig, ModelSlot
+from nebula_forecaster.config import BotConfig, ModelSlot, check_openrouter_balance
 from nebula_forecaster.prompts import (
     build_binary_prompt,
     build_date_prompt,
@@ -65,6 +67,38 @@ _ACTIVE_SLOT: contextvars.ContextVar[ModelSlot | None] = contextvars.ContextVar(
 # A usable distribution needs several percentiles; one or two means the parser
 # grabbed a stray number from a truncated answer.
 MIN_PARSED_PERCENTILES = 3
+
+
+FORMAT_SPEC_BINARY = "Probability: ZZ%"
+FORMAT_SPEC_NUMERIC = "\n".join(f"Percentile {p}: XX" for p in (10, 20, 40, 60, 80, 90))
+FORMAT_SPEC_DATE = "\n".join(f"Percentile {p}: YYYY-MM-DD" for p in (10, 20, 40, 60, 80, 90))
+
+
+def summarize_prediction(value: Any) -> Any:
+    """Compact JSON-safe summary of a member or aggregate forecast for calibration logs."""
+    try:
+        if isinstance(value, (int, float)):
+            return round(float(value), 4)
+        if isinstance(value, PredictedOptionList):
+            return {o.option_name: round(float(o.probability), 4) for o in value.predicted_options}
+        if isinstance(value, NumericDistribution):
+            cdf = value.get_cdf()
+            out: dict[str, float] = {}
+            for label, q in (("p10", 0.1), ("p50", 0.5), ("p90", 0.9)):
+                hit = next((pt.value for pt in cdf if pt.percentile >= q), cdf[-1].value)
+                out[label] = round(float(hit), 4)
+            return out
+    except Exception as exc:  # logging must never break a forecast
+        return f"unsummarizable: {type(exc).__name__}"
+    return str(value)[:200]
+
+
+def _current_question_cost() -> float | None:
+    """Cost so far of the innermost MonetaryCostManager (ForecastBot opens one per question)."""
+    managers = MonetaryCostManager._active_limit_managers.get()
+    if not managers:
+        return None
+    return round(float(managers[-1].current_usage), 5)
 
 
 def _require_answer_text(reasoning: str | None, slot_name: str) -> None:
@@ -103,6 +137,18 @@ class NebulaForecaster(ForecastBot):
         **kwargs: Any,
     ) -> None:
         self.bot_config = config
+        self._fallback_slots: tuple[ModelSlot, ...] = tuple(
+            ModelSlot(
+                name=f"fallback_{i}",
+                family="fallback",
+                model=model,
+                reasoning_effort="low",
+                weight=1.0,
+                timeout=180,
+                max_tokens=6000,
+            )
+            for i, model in enumerate(config.fallback_forecaster_models)
+        )
         self._slot_llms: dict[str, GeneralLlm] = {
             slot.name: _make_general_llm(
                 model=slot.model,
@@ -111,7 +157,7 @@ class NebulaForecaster(ForecastBot):
                 max_tokens=slot.max_tokens,
                 allowed_tries=2,
             )
-            for slot in config.ensemble
+            for slot in (*config.ensemble, *self._fallback_slots)
         }
         self._researcher_llm = _make_general_llm(
             model=config.researcher_model,
@@ -127,6 +173,24 @@ class NebulaForecaster(ForecastBot):
             max_tokens=4000,
             allowed_tries=1,
         )
+        self._second_researcher_llm: GeneralLlm | None = (
+            _make_general_llm(
+                model=config.second_researcher_model,
+                reasoning_effort=None,
+                timeout=150,
+                max_tokens=2500,
+                allowed_tries=1,
+            )
+            if config.second_researcher_model
+            else None
+        )
+        self._reformat_llm = _make_general_llm(
+            model=config.reformat_model,
+            reasoning_effort=None,
+            timeout=90,
+            max_tokens=600,
+            allowed_tries=2,
+        )
         self._parser_llm = _make_general_llm(
             model=config.parser_model,
             reasoning_effort=None,
@@ -135,7 +199,10 @@ class NebulaForecaster(ForecastBot):
             allowed_tries=2,
         )
         self._question_semaphore = asyncio.Semaphore(config.max_concurrent_questions)
+        self._balance_lock = asyncio.Lock()
+        self._balance_cache: tuple[float, float | None] = (0.0, None)
         self._last_member_weights: dict[int, list[float]] = {}
+        self._capture_context: dict[int, dict[str, Any]] = {}
 
         super().__init__(
             research_reports_per_question=1,
@@ -144,6 +211,8 @@ class NebulaForecaster(ForecastBot):
             publish_reports_to_metaculus=publish_reports_to_metaculus,
             skip_previously_forecasted_questions=skip_previously_forecasted_questions,
             extra_metadata_in_explanation=False,
+            # One good member is enough to post. A forecast always beats a missed question.
+            required_successful_predictions=0.0,
             llms={
                 "default": next(iter(self._slot_llms.values())),
                 "parser": self._parser_llm,
@@ -175,17 +244,58 @@ class NebulaForecaster(ForecastBot):
                 raise RuntimeError(
                     f"Skipping question {question.id_of_post}: only {secs_left:.0f}s left before close."
                 )
+            await self._assert_above_floor(question)
             fast_path = (
                 secs_left is not None
                 and secs_left < self.bot_config.fast_path_seconds_before_close
             )
-            return await run_research_pipeline(
-                question=question,
-                config=self.bot_config,
-                researcher_llm=self._researcher_llm,
-                fallback_researcher_llm=self._researcher_fallback_llm,
-                fast_path=fast_path,
+            try:
+                return await run_research_pipeline(
+                    question=question,
+                    config=self.bot_config,
+                    researcher_llm=self._researcher_llm,
+                    fallback_researcher_llm=self._researcher_fallback_llm,
+                    fast_path=fast_path,
+                    second_researcher_llm=self._second_researcher_llm,
+                )
+            except Exception as exc:
+                # Research must never cost us the question: forecast from the question text.
+                logger.warning("Research pipeline failed for post %s: %s", question.id_of_post, exc)
+                return (
+                    "### Research unavailable\nThe research step failed for this run. Forecast "
+                    "from base rates and the question text, keeping wide uncertainty."
+                )
+
+    async def _spendable_balance(self) -> float | None:
+        """OpenRouter spendable balance, cached for 60 s so parallel questions share one call."""
+        async with self._balance_lock:
+            checked_at, value = self._balance_cache
+            if time.monotonic() - checked_at < 60:
+                return value
+            try:
+                bal = await check_openrouter_balance()
+                rem = bal.get("effective_remaining")
+                value = float(rem) if isinstance(rem, (int, float)) else None
+            except Exception:
+                value = None
+            self._balance_cache = (time.monotonic(), value)
+            return value
+
+    async def _assert_above_floor(self, question: MetaculusQuestion) -> None:
+        """Refuse to start a question that could push the shared key under the money floor."""
+        floor = self.bot_config.min_balance_usd
+        if floor <= 0:
+            return
+        remaining = await self._spendable_balance()
+        reserve = self.bot_config.per_question_reserve_usd
+        if remaining is not None and remaining < floor + reserve:
+            raise RuntimeError(
+                f"Balance floor: ${remaining:.2f} left is under ${floor:.2f} + ${reserve:.2f} "
+                f"reserve; not starting post {question.id_of_post}."
             )
+
+    def _qid(self, question: MetaculusQuestion) -> int:
+        return int(question.id_of_question or question.id_of_post or id(question))
 
     async def _run_slot_prediction(
         self, slot: ModelSlot, question: MetaculusQuestion, research: str
@@ -208,35 +318,65 @@ class NebulaForecaster(ForecastBot):
         notepad.total_research_reports_attempted += 1
         research = await self.run_research(question)
 
-        tasks = [
-            self._run_slot_prediction(slot, question, research)
-            for slot in self.bot_config.ensemble
-        ]
-        raw_results = await asyncio.gather(*tasks, return_exceptions=True)
-
         valid_predictions: list[ReasonedPrediction[Any]] = []
         valid_weights: list[float] = []
         errors: list[str] = []
         member_summary: list[dict[str, Any]] = []
 
-        for slot, res in zip(self.bot_config.ensemble, raw_results):
-            if isinstance(res, BaseException):
-                logger.warning("Ensemble slot %s failed on post %s: %s", slot.name, question.id_of_post, res)
-                errors.append(f"{slot.name}: {type(res).__name__}: {res}")
-            else:
-                _, reasoned = res
-                valid_predictions.append(reasoned)
-                valid_weights.append(slot.weight)
-                member_summary.append({"slot": slot.name, "model": slot.model})
+        async def run_slots(slots: Sequence[ModelSlot]) -> None:
+            raw_results = await asyncio.gather(
+                *(self._run_slot_prediction(slot, question, research) for slot in slots),
+                return_exceptions=True,
+            )
+            for slot, res in zip(slots, raw_results):
+                if isinstance(res, BaseException):
+                    logger.warning(
+                        "Ensemble slot %s failed on post %s: %s", slot.name, question.id_of_post, res
+                    )
+                    errors.append(f"{slot.name}: {type(res).__name__}: {res}")
+                else:
+                    _, reasoned = res
+                    valid_predictions.append(reasoned)
+                    valid_weights.append(slot.weight)
+                    member_summary.append(
+                        {
+                            "slot": slot.name,
+                            "family": slot.family,
+                            "model": slot.model,
+                            "weight": slot.weight,
+                            "forecast": summarize_prediction(reasoned.prediction_value),
+                        }
+                    )
+
+        await run_slots(self.bot_config.ensemble)
+
+        used_fallback = False
+        if not valid_predictions:
+            # Every member failed: try cheap last-resort forecasters one at a time.
+            for fb_slot in self._fallback_slots:
+                logger.warning(
+                    "All ensemble members failed on post %s; trying fallback %s.",
+                    question.id_of_post,
+                    fb_slot.model,
+                )
+                used_fallback = True
+                await run_slots((fb_slot,))
+                if valid_predictions:
+                    break
 
         if not valid_predictions:
             raise RuntimeError(
-                f"All {len(self.bot_config.ensemble)} ensemble models failed on post {question.id_of_post}: {errors}"
+                f"All ensemble and fallback models failed on post {question.id_of_post}: {errors}"
             )
 
-        qid = int(question.id_of_question or question.id_of_post or id(question))
+        qid = self._qid(question)
         self._last_member_weights[qid] = valid_weights
-        self._record_capture(question, member_summary, errors)
+        self._capture_context[qid] = {
+            "members": member_summary,
+            "errors": errors,
+            "used_fallback": used_fallback,
+            "research_chars": len(research),
+        }
 
         return ResearchWithPredictions(
             research_report=research,
@@ -245,23 +385,31 @@ class NebulaForecaster(ForecastBot):
             predictions=valid_predictions,
         )
 
-    def _record_capture(
-        self,
-        question: MetaculusQuestion,
-        members: list[dict[str, Any]],
-        errors: Sequence[str],
-    ) -> None:
+    def _record_capture(self, question: MetaculusQuestion, aggregate: Any) -> None:
+        """Append one row per forecast: every member value plus the aggregate and cost.
+
+        These rows are the raw material for later calibration (e.g. Platt scaling) once
+        questions resolve, and for spotting members that fail or drift.
+        """
+        ctx = self._capture_context.pop(self._qid(question), {})
         try:
             path = Path(self.bot_config.captures_path)
             path.parent.mkdir(parents=True, exist_ok=True)
+            errors = ctx.get("errors", [])
             row = {
                 "timestamp_utc": datetime.now(UTC).isoformat(),
                 "post_id": question.id_of_post,
                 "question_id": question.id_of_question,
                 "question_type": type(question).__name__,
                 "profile": self.bot_config.profile,
-                "succeeded_members": members,
+                "published": bool(self.publish_reports_to_metaculus),
+                "succeeded_members": ctx.get("members", []),
                 "error_count": len(errors),
+                "errors": [e[:300] for e in errors],
+                "used_fallback": ctx.get("used_fallback", False),
+                "research_chars": ctx.get("research_chars"),
+                "aggregate": summarize_prediction(aggregate),
+                "cost_usd": _current_question_cost(),
             }
             with path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(row) + "\n")
@@ -273,8 +421,16 @@ class NebulaForecaster(ForecastBot):
         predictions: list[PredictionTypes],
         question: MetaculusQuestion,
     ) -> PredictionTypes:
-        qid = int(question.id_of_question or question.id_of_post or id(question))
-        weights = self._last_member_weights.get(qid)
+        aggregate = await self._aggregate_core(predictions, question)
+        self._record_capture(question, aggregate)
+        return aggregate
+
+    async def _aggregate_core(
+        self,
+        predictions: list[PredictionTypes],
+        question: MetaculusQuestion,
+    ) -> PredictionTypes:
+        weights = self._last_member_weights.get(self._qid(question))
 
         if isinstance(question, BinaryQuestion):
             return aggregate_binary(
@@ -298,6 +454,30 @@ class NebulaForecaster(ForecastBot):
                 tail_humility_weight=self.bot_config.tail_humility_weight,
             )
         return await super()._aggregate_predictions(predictions, question)
+
+    async def _reformat_answer(self, slot_name: str, reasoning: str, format_spec: str, extra: str = "") -> str:
+        """Last parse rescue: a cheap model copies the member's final answer into the exact format."""
+        tail = reasoning[-6000:]
+        prompt = clean_indents(
+            f"""
+            Below is the end of a forecaster's written analysis. Copy the forecaster's FINAL
+            answer into exactly this format and output nothing else:
+            {format_spec}
+            {extra}
+            Rules: use the forecaster's own final numbers. If the final answer is cut off or
+            missing, write the answer most consistent with the analysis. Plain numbers only,
+            no markdown, no units words, no scientific notation.
+
+            Analysis:
+            {tail}
+            """
+        )
+        try:
+            out = await self._reformat_llm.invoke(prompt)
+        except Exception as exc:
+            logger.warning("Reformat rescue failed for %s: %s", slot_name, exc)
+            return ""
+        return out or ""
 
     def _bound_messages(self, question: NumericQuestion | DateQuestion) -> tuple[str, str]:
         if isinstance(question, NumericQuestion):
@@ -352,6 +532,9 @@ class NebulaForecaster(ForecastBot):
         except Exception as exc:
             logger.warning("Structured binary parse failed for %s: %s; using regex.", slot_name, exc)
             prob = fallback_parse_binary(reasoning)
+        if prob is None:
+            rescued = await self._reformat_answer(slot_name, reasoning, FORMAT_SPEC_BINARY)
+            prob = fallback_parse_binary(rescued)
 
         if prob is None:
             raise ValueError(f"Could not parse binary probability from {slot_name} output.")
@@ -390,6 +573,12 @@ class NebulaForecaster(ForecastBot):
         except Exception as exc:
             logger.warning("Structured MC parse failed for %s: %s; using regex.", slot_name, exc)
             parsed_list = fallback_parse_multiple_choice(reasoning, question.options)
+        if parsed_list is None:
+            spec = "\n".join(f"{opt}: XX%" for opt in question.options)
+            rescued = await self._reformat_answer(
+                slot_name, reasoning, spec, "Probabilities must sum to 100%."
+            )
+            parsed_list = fallback_parse_multiple_choice(rescued, question.options)
 
         if parsed_list is None:
             raise ValueError(f"Could not parse multiple-choice options from {slot_name} output.")
@@ -425,6 +614,14 @@ class NebulaForecaster(ForecastBot):
         except Exception as exc:
             logger.warning("Structured numeric parse failed for %s: %s; using regex.", slot_name, exc)
             percentiles = fallback_parse_numeric_percentiles(reasoning)
+        if not percentiles:
+            rescued = await self._reformat_answer(
+                slot_name,
+                reasoning,
+                FORMAT_SPEC_NUMERIC,
+                f"Units: {question.unit_of_measure or 'as in the analysis'}. Values strictly increasing.",
+            )
+            percentiles = fallback_parse_numeric_percentiles(rescued)
 
         if not percentiles:
             raise ValueError(f"Could not parse numeric percentiles from {slot_name} output.")
@@ -465,6 +662,11 @@ class NebulaForecaster(ForecastBot):
         except Exception as exc:
             logger.warning("Structured date parse failed for %s: %s; using regex.", slot_name, exc)
             percentiles = fallback_parse_date_percentiles(reasoning)
+        if not percentiles:
+            rescued = await self._reformat_answer(
+                slot_name, reasoning, FORMAT_SPEC_DATE, "Dates strictly increasing."
+            )
+            percentiles = fallback_parse_date_percentiles(rescued)
 
         if not percentiles:
             raise ValueError(f"Could not parse date percentiles from {slot_name} output.")

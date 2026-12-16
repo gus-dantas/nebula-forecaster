@@ -68,8 +68,13 @@ def aggregate_binary(
     clip_min: float = 0.01,
     clip_max: float = 0.99,
     logit_blend: float = 0.5,
+    trim_extremes: bool = True,
 ) -> float:
-    """Aggregate binary probabilities with a linear/log-odds blend optimized for log peer score.
+    """Aggregate binary probabilities with a trimmed linear/log-odds blend.
+
+    With 4+ members the single lowest and single highest forecast (in log-odds) are
+    dropped first, like the Q4'24 winner's "drop the most extreme runs" rule, so one
+    confused member cannot drag the pool. No extremizing is applied.
 
     Pure linear pooling under-reacts when models agree strongly; pure log-odds pooling
     can over-react if a single model outputs an extreme tail. A 50/50 blend of weighted
@@ -84,6 +89,14 @@ def aggregate_binary(
         w = [1.0] * len(probs)
     else:
         w = [max(0.0, float(x)) for x in weights]
+        if sum(w) <= 0:
+            w = [1.0] * len(probs)
+
+    if trim_extremes and len(probs) >= 4:
+        order = sorted(range(len(probs)), key=lambda i: probs[i])
+        keep = sorted(order[1:-1])
+        probs = [probs[i] for i in keep]
+        w = [w[i] for i in keep]
         if sum(w) <= 0:
             w = [1.0] * len(probs)
 
@@ -378,19 +391,41 @@ def fallback_parse_binary(text: str) -> float | None:
     return None
 
 
+_PCT_LABEL = (
+    r"(?:percentile\s*(\d{1,2}(?:\.\d+)?)(?:st|nd|rd|th)?"
+    r"|p\s?(\d{1,2})"
+    r"|(\d{1,2})(?:st|nd|rd|th)\s*percentile)"
+)
+_NUMBER = r"([-+\u2212]?\s?\$?\s?\d[\d,]*(?:\.\d+)?(?:[eE][-+]?\d+)?)"
+_NUMERIC_LINE = re.compile(
+    rf"{_PCT_LABEL}\s*[*_]*\s*(?:[:=]|is|-|\u2013|\u2014)\s*[*_]*\s*~?\s*{_NUMBER}",
+    flags=re.IGNORECASE,
+)
+
+
+def _to_float(raw: str) -> float:
+    cleaned = raw.replace("\u2212", "-").replace("$", "").replace(",", "").replace(" ", "")
+    return float(cleaned)
+
+
 def fallback_parse_numeric_percentiles(text: str) -> list[Percentile] | None:
-    """Deterministic regex fallback for numeric percentile blocks."""
-    pattern = re.compile(
-        r"Percentile\s+(\d+(?:\.\d+)?)\s*:\s*([-+]?[\d,]+(?:\.\d+)?)",
-        flags=re.IGNORECASE,
-    )
+    """Deterministic regex fallback for numeric percentile blocks.
+
+    Accepts the requested "Percentile 10: 1,200" plus common drift such as markdown
+    bold ("**Percentile 10:** 1200"), "P10 = 1200", "10th percentile: $1,200",
+    unicode minus signs and scientific notation. The LAST block in the text wins.
+    """
     found: dict[float, float] = {}
-    for pct_str, val_str in pattern.findall(text):
-        pct = float(pct_str)
+    for m in _NUMERIC_LINE.finditer(text):
+        pct_str = m.group(1) or m.group(2) or m.group(3)
+        try:
+            pct = float(pct_str)
+            val = _to_float(m.group(4))
+        except (TypeError, ValueError):
+            continue
         if pct > 1.0:
             pct /= 100.0
-        val = float(val_str.replace(",", ""))
-        if 0.0 < pct < 1.0:
+        if 0.0 < pct < 1.0 and math.isfinite(val):
             found[pct] = val
 
     if len(found) < 3:
@@ -412,7 +447,8 @@ def fallback_parse_numeric_percentiles(text: str) -> list[Percentile] | None:
 def fallback_parse_date_percentiles(text: str) -> list[Percentile] | None:
     """Deterministic regex fallback for ISO date percentile blocks."""
     pattern = re.compile(
-        r"Percentile\s+(\d+(?:\.\d+)?)\s*:\s*(\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}Z?)?)",
+        r"Percentile\s*(\d+(?:\.\d+)?)(?:st|nd|rd|th)?\s*[*_]*\s*[:=\-]\s*[*_]*\s*"
+        r"(\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2})?Z?)?)",
         flags=re.IGNORECASE,
     )
     found: dict[float, float] = {}
@@ -422,6 +458,8 @@ def fallback_parse_date_percentiles(text: str) -> list[Percentile] | None:
             pct /= 100.0
         try:
             iso = date_str.rstrip("Z")
+            if "T" in iso and iso.count(":") == 1:
+                iso += ":00"
             if "T" in iso:
                 dt = datetime.fromisoformat(iso).replace(tzinfo=UTC)
             else:
@@ -453,7 +491,7 @@ def fallback_parse_multiple_choice(
     for opt in canonical_options:
         escaped = re.escape(opt)
         m = re.findall(
-            rf"{escaped}\s*[:=\-]\s*\*?\*?(\d+(?:\.\d+)?)\s*%?",
+            rf"{escaped}\s*[*_\"']*\s*[:=\-\u2013]\s*[*_]*\s*(\d+(?:\.\d+)?)\s*%?",
             text,
             flags=re.IGNORECASE,
         )

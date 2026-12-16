@@ -4,19 +4,22 @@ Open-source, fully autonomous AI forecasting bot built for the [Metaculus Future
 
 ## Architecture Highlights
 
-- **Decorrelated 3-Lab Frontier Ensemble:** Runs independent frontier reasoning models across **OpenAI**, **Anthropic**, and **Google** via OpenRouter (`gpt-6.2-sol`, `claude-opus-5.5`, `gemini-4-neon` in `balanced` mode; configurable `eco` and `frontier` profiles). No single model family holds a majority.
-- **Fault-Isolated Multi-Source Research Pipeline:**
-  - Direct resolution-source URL fetching & text extraction
-  - Congruent external prediction-market evidence (Polymarket, Manifold, Kalshi public APIs with token-overlap filtering)
-  - Empirical financial/FRED quantitative volatility anchors (horizon-scaled fat-tailed quantiles for recurring financial and macro numeric questions)
-  - Optional AskNews integration (`ASKNEWS_API_KEY` or OAuth client credentials)
-  - Native web-search LLM synthesis (`:online` via OpenRouter) with hard character/token budget caps
-- **Proper-Scoring-Rule Aggregation (Spot Peer Score):**
-  - **Binary:** 50/50 weighted linear + log-odds pool clipped strictly to `[0.01, 0.99]`
-  - **Multiple Choice:** Canonical re-keying against server-owned `question.options`, linear/geometric blend with `>= 0.005` floor per option
-  - **Numeric / Discrete / Date:** Pointwise weighted **mean** of member CDFs (preserving ensemble disagreement uncertainty) mixed with a 5% uniform tail-humility component
-- **Two-Phase Parsing & Determinism:** Free-form reasoning first, structured extraction via fast parser (`gpt-6-luna-pro`) with deterministic regex fallbacks.
-- **Budget & Deadline Guardrails:** Enforces hard per-run cost caps (`MonetaryCostManager`), OpenRouter credit checks, close-time safety gates, and immutable JSONL provenance captures (`runs/captures.jsonl`).
+- **Decorrelated 5-member, 4-lab ensemble (default `standard` profile):** `gpt-6.2-sol` at high reasoning effort (weight 1.3), `gpt-6.1-terra`, `claude-sonnet-5.5`, `gemini-4-hydrogen` and `x-ai/grok-4.3`, all via OpenRouter. Measured cost about US$0.16 per question. Other profiles: `eco` (3 members, about US$0.09), `balanced` and `frontier`.
+- **Coverage first:** one surviving member is enough to post (`required_successful_predictions=0`). If every member fails, cheap fallback forecasters (`claude-haiku-5.5`, then `deepseek-v4-pro`) answer instead of skipping. A research failure never blocks the forecast.
+- **Fault-isolated, two-route research:**
+  - Route 1: native web-search synthesis (`:online` via OpenRouter)
+  - Route 2: an independent search model (`perplexity/sonar`) run in parallel
+  - Raw, capped evidence passed straight to the forecasters: AskNews articles (optional, never blocking), free Google News RSS headlines with dates, and the resolution source page
+  - Prediction markets (Polymarket, Manifold, Kalshi) and FRED/Yahoo quantitative anchors
+  - Every source has its own timeout; prompts treat all web text as untrusted data
+- **Timing guards in every prompt:** the question had not resolved when it opened; assume the event has not happened unless a dated primary source after the open date says so; "before"/"by" questions are forward-looking.
+- **Proper-scoring-rule aggregation (spot peer score):**
+  - **Binary:** with 4+ members, drop the single highest and lowest, then a 50/50 weighted linear + log-odds pool, clipped to `[0.02, 0.98]`. No extremizing.
+  - **Multiple choice:** canonical re-keying against `question.options`, linear/geometric blend with a `>= 0.005` floor per option
+  - **Numeric / discrete / date:** pointwise weighted mean of member CDFs plus a 1.5% uniform tail-humility component
+- **Robust parsing:** structured extraction (`gpt-6-luna-pro`), then tolerant regex fallbacks (markdown, `P10 = ...`, `10th percentile`, currency, scientific notation, unicode minus), then a cheap reformat re-ask before a member is dropped.
+- **Calibration log:** `runs/captures.jsonl` stores every member forecast, the aggregate, errors, research size and per-question cost, for later recalibration once questions resolve.
+- **Money and run guardrails:** per-run cost cap (`MonetaryCostManager`), a spendable-balance floor (`--min-balance-usd`, default 15.50) checked at start, between tournaments and before every question, close-time gates, and a run lock so overlapping schedules never double-forecast.
 
 ## Quickstart
 
@@ -26,18 +29,19 @@ uv run pytest -v
 uv run ruff check .
 ```
 
-Run a dry-run smoke test on `bot-testing-area`:
+Dry run (nothing is posted):
 
 ```bash
 export METACULUS_TOKEN="..."
 export OPENROUTER_API_KEY="..."
-uv run python main.py --mode test_questions --limit 2 --profile eco --dry-run
+uv run python main.py --mode test_questions --limit 2 --dry-run
+uv run python main.py --dry-run --only-posts 12345 67890
 ```
 
-Run live on active tournaments (Fall 2026 / Spring 2027 + MiniBench):
+Run live on active tournaments (seasonal FutureEval + MiniBench + Market Pulse):
 
 ```bash
-uv run python main.py --mode tournament --profile balanced
+uv run python main.py --mode tournament --profile standard --min-balance-usd 15.5
 ```
 
 ## License

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import fcntl
 import logging
 import os
 import sys
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Literal
 
 import dotenv
@@ -15,10 +17,17 @@ import httpx
 from forecasting_tools import MetaculusClient, MonetaryCostManager
 
 from nebula_forecaster.bot import NebulaForecaster
-from nebula_forecaster.config import build_config, check_openrouter_balance
+from nebula_forecaster.config import (
+    DEFAULT_MIN_BALANCE_USD,
+    DEFAULT_PROFILE,
+    build_config,
+    check_openrouter_balance,
+)
 
 dotenv.load_dotenv()
 logger = logging.getLogger(__name__)
+
+LOCK_PATH = Path(__file__).resolve().parent / "runs" / "bot.lock"
 
 RunMode = Literal[
     "tournament",
@@ -142,6 +151,38 @@ async def _forecast_tournament(
     return await bot.forecast_on_tournament(tid, return_exceptions=True)
 
 
+def _acquire_run_lock(path: Path = LOCK_PATH):
+    """Return an open, exclusively locked file handle, or None if another run holds it.
+
+    Frequent schedules can overlap a long run; two live runs would double-forecast and
+    double-spend, so the second one exits cleanly instead.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = path.open("a+")
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+    handle.seek(0)
+    handle.truncate()
+    handle.write(f"{os.getpid()} {datetime.now(UTC).isoformat()}\n")
+    handle.flush()
+    return handle
+
+
+def summarize_question_costs(reports: list) -> tuple[int, float, float]:
+    """(count, total, mean) of per-question cost from successful ForecastReports."""
+    costs = [
+        float(r.price_estimate)
+        for r in reports
+        if not isinstance(r, BaseException) and isinstance(getattr(r, "price_estimate", None), (int, float))
+    ]
+    if not costs:
+        return 0, 0.0, 0.0
+    return len(costs), sum(costs), sum(costs) / len(costs)
+
+
 async def _run(args: argparse.Namespace) -> int:
     if args.check_balance:
         bal = await check_openrouter_balance()
@@ -149,18 +190,23 @@ async def _run(args: argparse.Namespace) -> int:
         return 0 if bal.get("status") == "ok" else 1
 
     _check_required_env(dry_run=args.dry_run)
-    config = build_config(profile=args.profile, max_run_cost_usd=args.max_cost_usd)
+    config = build_config(
+        profile=args.profile,
+        max_run_cost_usd=args.max_cost_usd,
+        min_balance_usd=args.min_balance_usd,
+    )
+    floor = config.min_balance_usd
 
     bal = await check_openrouter_balance()
     logger.info("OpenRouter credit balance check: %s", bal)
     start_usage = bal.get("usage") if isinstance(bal.get("usage"), (int, float)) else None
     remaining = bal.get("effective_remaining")
-    if isinstance(remaining, (int, float)) and remaining < 0.50:
+    if isinstance(remaining, (int, float)) and remaining < floor:
         logger.error(
-            "OpenRouter spendable balance ($%.2f) is below $0.50 safety floor "
-            "(key limit_remaining=%s, account_remaining=%s, is_free_tier=%s). "
-            "Add credits at https://openrouter.ai/settings/credits; aborting.",
+            "OpenRouter spendable balance ($%.2f) is below the $%.2f safety floor "
+            "(key limit_remaining=%s, account_remaining=%s, is_free_tier=%s); aborting.",
             remaining,
+            floor,
             bal.get("limit_remaining"),
             bal.get("account_remaining"),
             bal.get("is_free_tier"),
@@ -202,10 +248,11 @@ async def _run(args: argparse.Namespace) -> int:
                             config.max_run_cost_usd,
                         )
                         break
-                    if isinstance(mid_rem, (int, float)) and mid_rem < 0.50:
+                    if isinstance(mid_rem, (int, float)) and mid_rem < floor:
                         logger.warning(
-                            "OpenRouter spendable balance ($%.2f) dropped below $0.50 safety floor; stopping.",
+                            "OpenRouter spendable balance ($%.2f) dropped below the $%.2f safety floor; stopping.",
                             mid_rem,
+                            floor,
                         )
                         break
         elif args.mode == "minibench":
@@ -251,6 +298,13 @@ async def _run(args: argparse.Namespace) -> int:
             else "n/a",
         )
 
+    n_cost, total_cost, mean_cost = summarize_question_costs(reports)
+    logger.info(
+        "Per-question cost (OpenRouter-reported, this bot only): %d question(s), total $%.4f, mean $%.4f.",
+        n_cost,
+        total_cost,
+        mean_cost,
+    )
     bot.log_report_summary(reports)
     failures = [r for r in reports if isinstance(r, BaseException)]
     if failures and len(failures) == len(reports):
@@ -276,9 +330,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--profile",
-        choices=["balanced", "eco", "frontier"],
-        default=os.getenv("NEBULA_PROFILE", "balanced"),
-        help="Model ensemble budget profile (default: balanced).",
+        choices=["standard", "balanced", "eco", "frontier"],
+        default=os.getenv("NEBULA_PROFILE", DEFAULT_PROFILE),
+        help=f"Model ensemble budget profile (default: {DEFAULT_PROFILE}).",
+    )
+    parser.add_argument(
+        "--min-balance-usd",
+        type=float,
+        default=None,
+        help=(
+            "Never start or continue forecasting when the OpenRouter spendable balance is below "
+            f"this many USD (default: env NEBULA_MIN_BALANCE_USD or {DEFAULT_MIN_BALANCE_USD})."
+        ),
     )
     parser.add_argument(
         "--max-cost-usd",
@@ -317,4 +380,11 @@ if __name__ == "__main__":
         level=logging.INFO,
         format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
     )
-    sys.exit(asyncio.run(_run(parse_args())))
+    cli_args = parse_args()
+    # Only live (publishing) runs need the lock; dry runs and balance checks never block them.
+    needs_lock = not (cli_args.check_balance or cli_args.dry_run)
+    lock = _acquire_run_lock() if needs_lock else None
+    if needs_lock and lock is None:
+        logger.info("Another Nebula Forecaster run holds %s; exiting without work.", LOCK_PATH)
+        sys.exit(0)
+    sys.exit(asyncio.run(_run(cli_args)))

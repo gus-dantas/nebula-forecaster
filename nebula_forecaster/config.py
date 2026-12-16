@@ -8,7 +8,13 @@ from typing import Literal
 
 import httpx
 
-BudgetProfile = Literal["balanced", "eco", "frontier"]
+BudgetProfile = Literal["standard", "balanced", "eco", "frontier"]
+
+DEFAULT_PROFILE: BudgetProfile = "standard"
+
+# Never let the shared OpenRouter balance fall under this (USD). The bot refuses to
+# start, and stops between tournaments, once the spendable balance is at or below it.
+DEFAULT_MIN_BALANCE_USD = 15.50
 
 
 @dataclass(frozen=True)
@@ -28,15 +34,32 @@ class ModelSlot:
 class BotConfig:
     """Immutable run configuration recorded into provenance captures."""
 
-    profile: BudgetProfile = "balanced"
+    profile: BudgetProfile = DEFAULT_PROFILE
     ensemble: tuple[ModelSlot, ...] = field(default_factory=tuple)
     researcher_model: str = "openrouter/google/gemini-4-hydrogen:online"
     researcher_fallback_model: str = "openrouter/openai/gpt-6.2-sol:online"
+    # Independent second search route (different search backend from the :online plugin).
+    second_researcher_model: str | None = "openrouter/perplexity/sonar"
     parser_model: str = "openrouter/openai/gpt-6-luna-pro"
-    max_research_chars: int = 16000
+    # Cheap model that re-writes a member's answer into the exact final format when
+    # both the structured parser and the regex fallback fail.
+    reformat_model: str = "openrouter/anthropic/claude-haiku-5.5"
+    # Last-resort forecasters, tried in order, only when EVERY ensemble member failed.
+    # A cheap forecast beats a missed question (missed questions score nothing).
+    fallback_forecaster_models: tuple[str, ...] = (
+        "openrouter/anthropic/claude-haiku-5.5",
+        "openrouter/deepseek/deepseek-v4-pro",
+    )
+    max_research_chars: int = 20000
+    # Raw (unsummarized) evidence passed straight to the forecasters, capped.
+    max_raw_evidence_chars: int = 5000
     tail_humility_weight: float = 0.015
-    binary_clip_min: float = 0.01
-    binary_clip_max: float = 0.99
+    # Clip binary forecasts to [0.02, 0.98]; no extremizing anywhere.
+    binary_clip_min: float = 0.02
+    binary_clip_max: float = 0.98
+    min_balance_usd: float = DEFAULT_MIN_BALANCE_USD
+    per_question_reserve_usd: float = 0.40
+    enable_news_rss: bool = True
     mc_prob_floor: float = 0.005
     max_concurrent_questions: int = 3
     max_run_cost_usd: float = 12.0
@@ -51,6 +74,50 @@ class BotConfig:
 
 
 PROFILES: dict[BudgetProfile, tuple[ModelSlot, ...]] = {
+    # Default since 16 Dec 2026, target <= $0.25/question. Five decorrelated forecasts
+    # from four labs: one strong high-effort member (GPT-6.2 Sol, the metac-agent Sol bot
+    # averages ~19.5/question) plus the three eco members and a cheap xAI member (Grok is
+    # weak solo but the most valuable ensemble member in the Mantic study, so weight < 1).
+    "standard": (
+        ModelSlot(
+            name="openai_sol",
+            family="openai",
+            model="openrouter/openai/gpt-6.2-sol",
+            reasoning_effort="high",
+            weight=1.3,
+            timeout=300,
+            max_tokens=12000,
+        ),
+        ModelSlot(
+            name="openai_terra",
+            family="openai",
+            model="openrouter/openai/gpt-6.1-terra",
+            reasoning_effort="medium",
+            weight=1.0,
+        ),
+        ModelSlot(
+            name="anthropic_sonnet",
+            family="anthropic",
+            model="openrouter/anthropic/claude-sonnet-5.5",
+            reasoning_effort="medium",
+            weight=1.0,
+        ),
+        ModelSlot(
+            name="google_hydrogen",
+            family="google",
+            model="openrouter/google/gemini-4-hydrogen",
+            reasoning_effort="medium",
+            weight=1.0,
+            max_tokens=12000,
+        ),
+        ModelSlot(
+            name="xai_grok",
+            family="xai",
+            model="openrouter/x-ai/grok-4.3",
+            reasoning_effort="medium",
+            weight=0.8,
+        ),
+    ),
     # ~$0.20-$0.25/question total across 3 independent labs (OpenAI + Anthropic + Google)
     "balanced": (
         ModelSlot(
@@ -135,8 +202,9 @@ PROFILES: dict[BudgetProfile, tuple[ModelSlot, ...]] = {
 
 
 def build_config(
-    profile: BudgetProfile = "balanced",
+    profile: BudgetProfile = DEFAULT_PROFILE,
     max_run_cost_usd: float | None = None,
+    min_balance_usd: float | None = None,
 ) -> BotConfig:
     """Create a BotConfig from a named budget profile and environment overrides."""
     if profile not in PROFILES:
@@ -164,6 +232,11 @@ def build_config(
             "openrouter/openai/gpt-6-luna-pro",
         ),
         max_run_cost_usd=cost_cap,
+        min_balance_usd=(
+            min_balance_usd
+            if min_balance_usd is not None
+            else float(os.getenv("NEBULA_MIN_BALANCE_USD", str(DEFAULT_MIN_BALANCE_USD)))
+        ),
     )
 
 

@@ -21,9 +21,10 @@ on:
       profile:
         description: "Ensemble budget profile"
         required: true
-        default: "balanced"
+        default: "standard"
         type: choice
         options:
+          - standard
           - balanced
           - eco
           - frontier
@@ -64,7 +65,7 @@ jobs:
           MAX_RUN_COST_USD: "8.0"
         run: |
           MODE="${{ github.event.inputs.mode || 'tournament' }}"
-          PROFILE="${{ github.event.inputs.profile || 'balanced' }}"
+          PROFILE="${{ github.event.inputs.profile || 'standard' }}"
           DRY_FLAG=""
           if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
             DRY_FLAG="--dry-run"

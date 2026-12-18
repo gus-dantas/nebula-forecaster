@@ -2,8 +2,9 @@ name: Run Nebula Forecaster
 
 on:
   schedule:
-    # Run every 30 minutes to catch every 3-hour FutureEval & MiniBench question window
-    - cron: "*/30 * * * *"
+    # Every 15 minutes, away from :00 and :30. GitHub delays or drops scheduled runs at
+    # busy minutes: "*/30" fired only 1 to 5 times a day here (10 to 18 Dec 2026).
+    - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
     inputs:
       mode:

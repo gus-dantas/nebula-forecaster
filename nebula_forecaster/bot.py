@@ -268,12 +268,9 @@ class NebulaForecaster(ForecastBot):
         )
 
     def _seconds_until_close(self, question: MetaculusQuestion) -> float | None:
-        close_time = getattr(question, "close_time", None)
-        if not isinstance(close_time, datetime):
-            return None
-        now = datetime.now(UTC)
-        target = close_time if close_time.tzinfo else close_time.replace(tzinfo=UTC)
-        return (target - now).total_seconds()
+        """Seconds left before the forecast stops counting (spot scoring time or close)."""
+        left = minutes_to_close(question)
+        return None if left is None else left * 60.0
 
     def _active_forecaster_llm(self) -> tuple[str, GeneralLlm]:
         slot = _ACTIVE_SLOT.get()
@@ -409,7 +406,7 @@ class NebulaForecaster(ForecastBot):
         async with self._question_semaphore:
             secs_left = self._seconds_until_close(question)
             if secs_left is not None and secs_left < self.bot_config.min_seconds_before_close:
-                reason = f"only {secs_left:.0f}s left before close"
+                reason = f"only {secs_left:.0f}s left before the forecast stops counting (spot score or close)"
                 self._note_skip(question, reason)
                 raise QuestionSkipped(f"Skipping question {question.id_of_post}: {reason}.")
             await self._assert_above_floor(question)

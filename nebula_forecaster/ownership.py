@@ -13,8 +13,9 @@ the post deadline, so a slow run can never post into the other runner's window. 
 runner also re-reads the question right before spending and right before posting, and
 skips it when a forecast is already there.
 
-Market Pulse questions stay open for days and are forecast shortly before they close,
-so the same split is applied to minutes left before the close instead of question age.
+Market Pulse questions stay open for days and are forecast shortly before the moment
+their spot score is taken (the close, or an earlier spot scoring time), so the same split
+is applied to the minutes left before that moment instead of question age.
 
 Runner "any" (manual runs, dry runs, tests) is not restricted.
 """
@@ -70,17 +71,80 @@ def minutes_since_open(question: Any, now: datetime | None = None) -> float | No
     return ((now or utc_now()) - opened).total_seconds() / 60.0
 
 
-def minutes_to_close(question: Any, now: datetime | None = None) -> float | None:
-    closes = _aware(getattr(question, "close_time", None))
-    if closes is None:
+def _parse_time(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return _aware(value)
+    if not value:
         return None
-    return (closes - (now or utc_now())).total_seconds() / 60.0
+    try:
+        return _aware(datetime.fromisoformat(str(value).replace("Z", "+00:00")))
+    except ValueError:
+        return None
+
+
+def deadline_from_times(opened: Any, closes: Any, spot: Any = None, reveal: Any = None) -> datetime | None:
+    """The moment the forecast that counts is taken: the spot scoring time, never after the close.
+
+    Bot tournaments and Market Pulse pay on the spot score, which Metaculus reads at
+    `spot_scoring_time`, else at the reveal of the community prediction when that is after
+    the open, else at the close (Question.get_spot_scoring_time in the Metaculus source).
+    On most questions this is the close, but Market Pulse has questions scored days before
+    they close: a forecast after that moment costs money and earns nothing.
+
+    Values may be datetimes or ISO strings from the API.
+    """
+    opened_at, closes_at = _parse_time(opened), _parse_time(closes)
+    spot_at = _parse_time(spot)
+    if spot_at is None:
+        reveal_at = _parse_time(reveal)
+        if reveal_at is not None and opened_at is not None and reveal_at > opened_at:
+            spot_at = reveal_at
+    if spot_at is None:
+        return closes_at
+    return min(spot_at, closes_at) if closes_at is not None else spot_at
+
+
+def scoring_deadline(question: Any) -> datetime | None:
+    """deadline_from_times for a forecasting-tools question object."""
+    api_json = getattr(question, "api_json", None)
+    raw = api_json.get("question") if isinstance(api_json, dict) else None
+    raw = raw if isinstance(raw, dict) else {}
+    return deadline_from_times(
+        getattr(question, "open_time", None),
+        getattr(question, "close_time", None),
+        raw.get("spot_scoring_time"),
+        getattr(question, "cp_reveal_time", None) or raw.get("cp_reveal_time"),
+    )
+
+
+def minutes_to_close(question: Any, now: datetime | None = None) -> float | None:
+    """Minutes left before the forecast stops counting (see scoring_deadline)."""
+    deadline = scoring_deadline(question)
+    if deadline is None:
+        return None
+    return (deadline - (now or utc_now())).total_seconds() / 60.0
 
 
 def is_market_pulse(question: Any) -> bool:
     slugs = getattr(question, "tournament_slugs", None) or []
     url = str(getattr(question, "page_url", "") or "")
     return any("market-pulse" in str(s).lower() for s in slugs) or "market-pulse" in url.lower()
+
+
+def is_bot_prize_tournament(slug: str, name: str, bots: str) -> bool:
+    """True for a tournament this bot plays: seasonal bot tournament, MiniBench, Market Pulse.
+
+    A bots-only leaderboard is the mark of the seasonal bot tournament whatever it is
+    called (past slugs: aibq4, fall-aib-2025, spring-aib-2026, summer-futureeval-2026), so
+    a new season is picked up on its first day without a code change.
+    """
+    slug, name = slug.lower(), name.lower()
+    return (
+        bots == "bots_only"
+        or (("market-pulse" in slug or "market pulse" in name) and bots == "include")
+        or "minibench" in slug
+        or "minibench" in name
+    )
 
 
 def may_start(

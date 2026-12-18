@@ -38,7 +38,7 @@ uv run python main.py --mode test_questions --limit 2 --dry-run
 uv run python main.py --dry-run --only-posts 12345 67890
 ```
 
-Run live on active tournaments (seasonal FutureEval + MiniBench + Market Pulse):
+Run live on active tournaments (seasonal FutureEval + MiniBench + Market Pulse; a new season or Market Pulse quarter is found by itself from the Metaculus tournament list: bots-only leaderboard, or a Market Pulse that includes bots):
 
 ```bash
 uv run python main.py --mode tournament --profile standard --min-balance-usd 15.5
@@ -55,7 +55,7 @@ without ever forecasting a question twice:
 | Who may start a forecast | local | cloud | local (rescue) |
 | Must be posted before | 38 | 138 | close |
 
-- **Time split** (`nebula_forecaster/ownership.py`): each runner only starts questions in its own slice and must post inside it. The gaps are longer than the slack, so a slow run cannot post into the other slice. Market Pulse uses minutes before the close.
+- **Time split** (`nebula_forecaster/ownership.py`): each runner only starts questions in its own slice and must post inside it. The gaps are longer than the slack, so a slow run cannot post into the other slice. Market Pulse uses minutes before the moment its spot score is taken: the close, or an earlier `spot_scoring_time` (some questions are scored days before they close; after that moment the bot skips them, because a forecast there costs money and earns nothing).
 - **Live check:** right before spending and right before posting, the runner re-reads the question and skips it when a forecast is already there.
 - **Handshake** (`nebula_forecaster/cloud_gate.py`): the cloud workflow forecasts nothing in its first 90 minutes, and the local machine follows the split as soon as it sees a live cloud run in the public run list. If GitHub cannot be read, both take the safe side.
 - **Money:** both stop at the balance floor (15.50 by default) and each keeps a reserve for the question the other may be paying for. Below the floor a run ends cleanly with a warning.

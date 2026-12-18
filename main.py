@@ -26,6 +26,7 @@ from nebula_forecaster.config import (
     check_openrouter_balance,
     money,
 )
+from nebula_forecaster.ownership import is_bot_prize_tournament, scoring_deadline
 
 dotenv.load_dotenv()
 logger = logging.getLogger(__name__)
@@ -75,11 +76,7 @@ def _discover_active_tournaments(client: MetaculusClient) -> list[int | str]:
                     continue
                 if fend and fend < now_iso:
                     continue
-                if (
-                    (("futureeval" in slug.lower() or "futureeval" in name) and bots == "bots_only")
-                    or (("market-pulse" in slug.lower() or "market pulse" in name) and bots == "include")
-                    or ("minibench" in slug.lower() or "minibench" in name)
-                ):
+                if is_bot_prize_tournament(slug, name, bots):
                     tournaments.append(slug or int(item["id"]))
                     seen_slugs.add(tid_key)
     except Exception as exc:
@@ -126,16 +123,19 @@ def _filter_market_pulse_due(
     min_seconds: int,
     max_seconds: int,
 ) -> list:
-    """Keep only spot-scored Market Pulse questions closing within the fresh-data window."""
+    """Keep only Market Pulse questions whose spot score is taken within the fresh-data window.
+
+    The spot score is usually taken at the close, sometimes days earlier; a question whose
+    moment has passed is dropped, because a forecast there costs money and earns nothing.
+    """
     now = datetime.now(UTC)
     due = []
     for q in questions:
         if getattr(q, "already_forecasted", False):
             continue
-        ct = getattr(q, "close_time", None)
-        if isinstance(ct, datetime):
-            target = ct if ct.tzinfo else ct.replace(tzinfo=UTC)
-            secs = (target - now).total_seconds()
+        deadline = scoring_deadline(q)
+        if deadline is not None:
+            secs = (deadline - now).total_seconds()
             if min_seconds <= secs <= max_seconds:
                 due.append(q)
         else:

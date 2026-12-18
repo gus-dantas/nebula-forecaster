@@ -444,3 +444,119 @@ async def test_start_below_floor_ends_cleanly_without_spending(monkeypatch, caps
     out = capsys.readouterr().out
     assert "::warning::Balance floor reached" in out
     assert "15.1" not in out  # the account balance never reaches a public run page
+
+
+# ------------------------------------------- the moment that counts: spot score, not the close
+
+
+def _times(spot_in_h: float | None, close_in_h: float = 72.0, reveal_in_h: float | None = None, opened_h_ago: float = 80.0):
+    now = datetime.now(UTC)
+    iso = lambda h: None if h is None else (now + timedelta(hours=h)).isoformat().replace("+00:00", "Z")  # noqa: E731
+    return iso(-opened_h_ago), iso(close_in_h), iso(spot_in_h), iso(reveal_in_h)
+
+
+def test_deadline_is_the_spot_scoring_time_when_it_comes_before_the_close() -> None:
+    now = datetime.now(UTC)
+    deadline = ownership.deadline_from_times(*_times(spot_in_h=5.0))
+    assert deadline is not None and abs((deadline - now).total_seconds() - 5 * 3600) < 5
+    # Never later than the close, even with a spot time set after it.
+    late = ownership.deadline_from_times(*_times(spot_in_h=100.0))
+    assert late is not None and abs((late - now).total_seconds() - 72 * 3600) < 5
+
+
+def test_deadline_follows_the_metaculus_fallback_order() -> None:
+    now = datetime.now(UTC)
+    # No spot time: the community prediction reveal counts, when it is after the open.
+    reveal = ownership.deadline_from_times(*_times(spot_in_h=None, reveal_in_h=6.0))
+    assert reveal is not None and abs((reveal - now).total_seconds() - 6 * 3600) < 5
+    # A reveal before the open is ignored, and with nothing else the close counts.
+    opened, closes, _, _ = _times(spot_in_h=None)
+    before_open = (now - timedelta(hours=200)).isoformat()
+    for deadline in (
+        ownership.deadline_from_times(opened, closes, None, before_open),
+        ownership.deadline_from_times(opened, closes),
+    ):
+        assert deadline is not None and abs((deadline - now).total_seconds() - 72 * 3600) < 5
+    assert ownership.deadline_from_times(None, None) is None
+    assert ownership.deadline_from_times(opened, closes, "not a date") is not None
+
+
+def _market_pulse_question(spot_in_h: float | None, close_in_h: float = 72.0, forecasted: bool = False):
+    question = _question(age_min=80 * 60, window_min=(80 + close_in_h) * 60, slug="market-pulse-26q4")
+    if spot_in_h is not None:
+        spot = (datetime.now(UTC) + timedelta(hours=spot_in_h)).isoformat().replace("+00:00", "Z")
+        question.api_json = {"question": {"spot_scoring_time": spot}}
+    question.already_forecasted = forecasted
+    return question
+
+
+def test_market_pulse_window_follows_the_spot_time_not_the_close() -> None:
+    """Real case of 18 Dec 2026: post 46010 closes 21 Dec but is scored 18 Dec 13:00 UTC."""
+    half_day = 12 * 3600
+    scored_today = _market_pulse_question(spot_in_h=5.0)  # closes in 3 days, scored in 5 h
+    scored_at_close = _market_pulse_question(spot_in_h=None)  # closes in 3 days
+    already_scored = _market_pulse_question(spot_in_h=-9.0)  # spot time passed, still open
+    closing_soon = _market_pulse_question(spot_in_h=None, close_in_h=4.0)
+    done = _market_pulse_question(spot_in_h=5.0, forecasted=True)
+    due = main._filter_market_pulse_due(
+        [scored_today, scored_at_close, already_scored, closing_soon, done], min_seconds=90, max_seconds=half_day
+    )
+    assert due == [scored_today, closing_soon]
+    assert 299 < ownership.minutes_to_close(scored_today) < 301
+    assert ownership.minutes_to_close(already_scored) < 0
+
+
+async def test_bot_does_not_pay_for_a_question_whose_spot_score_was_already_taken(tmp_path) -> None:
+    bot = _bot(tmp_path, "any")
+    with patch.object(bot, "_assert_above_floor", new=AsyncMock()) as floor:
+        with pytest.raises(QuestionSkipped, match="stops counting"):
+            await bot.run_research(_market_pulse_question(spot_in_h=-9.0))
+    floor.assert_not_awaited()
+    for llm in bot._slot_llms.values():
+        llm.invoke.assert_not_awaited()
+
+
+def test_ordinary_three_hour_question_keeps_the_close_as_its_deadline() -> None:
+    question = _question(age_min=5.0, window_min=180.0)
+    question.api_json = {"question": {"spot_scoring_time": question.close_time.isoformat()}}
+    assert 174 < ownership.minutes_to_close(question) < 176
+
+
+# ------------------------------------------------- a new season is found on its first day
+
+
+@pytest.mark.parametrize(
+    ("slug", "name", "bots", "expected"),
+    [
+        ("spring-futureeval-2027", "Spring 2027 FutureEval Bot Tournament", "bots_only", True),
+        ("spring-aib-2027", "Spring 2027 AI Benchmark", "bots_only", True),  # any name, as in 2024-2026
+        ("market-pulse-27q1", "Market Pulse Challenge 27Q1", "include", True),
+        ("minibench", "MiniBench", "", True),
+        ("minibench-2027-01-05", "MiniBench Jan 5", "bots_only", True),
+        ("metaculus-cup-spring-2027", "Metaculus Cup Spring 2027", "exclude_and_show", False),
+        ("market-pulse-27q1", "Market Pulse Challenge 27Q1", "exclude_and_show", False),
+        ("", "Animal Futures Tournament", "include", False),
+        ("ACX2027", "ACX 2027 Prediction Contest", "exclude_and_show", False),
+    ],
+)
+def test_bot_tournaments_are_recognised_whatever_the_season_is_called(slug, name, bots, expected) -> None:
+    assert ownership.is_bot_prize_tournament(slug, name, bots) is expected
+
+
+def test_discovery_adds_a_new_season_and_skips_ended_and_human_tournaments(monkeypatch) -> None:
+    now = datetime.now(UTC)
+    soon, past = (now + timedelta(days=90)).isoformat(), (now - timedelta(days=30)).isoformat()
+    listing = [
+        {"id": 1, "slug": "spring-aib-2027", "name": "Spring 2027 AI Benchmark", "bot_leaderboard_status": "bots_only", "forecasting_end_date": soon},
+        {"id": 2, "slug": "market-pulse-27q1", "name": "Market Pulse Challenge 27Q1", "bot_leaderboard_status": "include", "forecasting_end_date": soon},
+        {"id": 3, "slug": "summer-futureeval-2026", "name": "Summer 2026 FutureEval Bot Tournament", "bot_leaderboard_status": "bots_only", "forecasting_end_date": past},
+        {"id": 4, "slug": "metaculus-cup-spring-2027", "name": "Metaculus Cup", "bot_leaderboard_status": "exclude_and_show", "forecasting_end_date": soon},
+        {"id": 5, "slug": "", "name": "Animal Futures Tournament", "bot_leaderboard_status": "include", "forecasting_end_date": soon},
+    ]
+    monkeypatch.setenv("METACULUS_TOKEN", "test-token")
+    monkeypatch.setattr(main.httpx, "get", lambda *a, **k: SimpleNamespace(status_code=200, json=lambda: listing))
+    client = SimpleNamespace(
+        CURRENT_AI_COMPETITION_ID=33121, CURRENT_MINIBENCH_ID="minibench", CURRENT_MARKET_PULSE_ID="market-pulse-26q4"
+    )
+    found = main._discover_active_tournaments(client)
+    assert found == [33121, "minibench", "market-pulse-26q4", "spring-aib-2027", "market-pulse-27q1"]

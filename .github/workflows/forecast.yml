@@ -1,10 +1,18 @@
 name: Run Nebula Forecaster
 
+# The title is how the local machine recognises a live cloud run through the public API
+# (nebula_forecaster/cloud_gate.py: LIVE_TITLE). Keep the two equal.
+run-name: ${{ github.event_name == 'push' && 'Secrets check' || (inputs.dry_run && 'Forecast (dry run)' || 'Forecast (live)') }}
+
 on:
   schedule:
     # Every 15 minutes, away from :00 and :30. GitHub delays or drops scheduled runs at
     # busy minutes: "*/30" fired only 1 to 5 times a day here (10 to 18 Dec 2026).
     - cron: "7,22,37,52 * * * *"
+  push:
+    # A change of this file starts one run that only reports which secrets exist.
+    branches: [main]
+    paths: [".github/workflows/forecast.yml"]
   workflow_dispatch:
     inputs:
       mode:
@@ -35,40 +43,82 @@ on:
         default: false
         type: boolean
 
-concurrency:
-  group: nebula-forecaster-run
-  cancel-in-progress: false
+permissions:
+  contents: read
+  actions: read
 
 jobs:
   forecast:
-    if: github.event_name == 'workflow_dispatch' || vars.ENABLE_SCHEDULE == 'true'
+    # Scheduled runs stay off until the repository variable ENABLE_SCHEDULE is "true".
+    if: github.event_name != 'schedule' || vars.ENABLE_SCHEDULE == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    concurrency:
+      group: nebula-forecaster-run
+      cancel-in-progress: false
     steps:
+      - name: Check secrets by name (values are never shown)
+        env:
+          # Only "yes" or "no" reaches this step, never a secret value.
+          HAS_METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN != '' && 'yes' || 'no' }}
+          HAS_OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY != '' && 'yes' || 'no' }}
+          HAS_ASKNEWS_API_KEY: ${{ secrets.ASKNEWS_API_KEY != '' && 'yes' || 'no' }}
+          SCHEDULE_ON: ${{ vars.ENABLE_SCHEDULE == 'true' && 'yes' || 'no' }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          echo "METACULUS_TOKEN set: $HAS_METACULUS_TOKEN"
+          echo "OPENROUTER_API_KEY set: $HAS_OPENROUTER_API_KEY"
+          echo "ASKNEWS_API_KEY set: $HAS_ASKNEWS_API_KEY (optional)"
+          echo "ENABLE_SCHEDULE is true: $SCHEDULE_ON"
+          echo "::notice::secrets METACULUS_TOKEN=$HAS_METACULUS_TOKEN OPENROUTER_API_KEY=$HAS_OPENROUTER_API_KEY ASKNEWS_API_KEY=$HAS_ASKNEWS_API_KEY schedule_on=$SCHEDULE_ON"
+          if [ "$HAS_METACULUS_TOKEN" = "no" ] || [ "$HAS_OPENROUTER_API_KEY" = "no" ]; then
+            if [ "$EVENT" = "push" ]; then
+              echo "::warning::A required secret is missing. Add it under Settings > Secrets and variables > Actions."
+            else
+              echo "::error::A required secret is missing. Add it under Settings > Secrets and variables > Actions."
+              exit 1
+            fi
+          fi
+
       - name: Checkout repository
+        if: github.event_name != 'push'
         uses: actions/checkout@v4
 
       - name: Set up uv
+        if: github.event_name != 'push'
         uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
 
       - name: Install dependencies
+        if: github.event_name != 'push'
         run: uv sync --frozen
 
       - name: Run forecasting bot
+        if: github.event_name != 'push'
         env:
           METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           ASKNEWS_API_KEY: ${{ secrets.ASKNEWS_API_KEY }}
-          ASKNEWS_CLIENT_ID: ${{ secrets.ASKNEWS_CLIENT_ID }}
-          ASKNEWS_SECRET: ${{ secrets.ASKNEWS_SECRET }}
+          GH_TOKEN: ${{ github.token }}
           MAX_RUN_COST_USD: "8.0"
+          MODE: ${{ inputs.mode || 'tournament' }}
+          PROFILE: ${{ inputs.profile || 'standard' }}
+          DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
         run: |
-          MODE="${{ github.event.inputs.mode || 'tournament' }}"
-          PROFILE="${{ github.event.inputs.profile || 'standard' }}"
           DRY_FLAG=""
-          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
+          if [ "$DRY_RUN" = "true" ]; then
             DRY_FLAG="--dry-run"
           fi
-          uv run python main.py --mode "$MODE" --profile "$PROFILE" $DRY_FLAG
+          # "cloud" = this runner only takes questions in its own time slice, re-checks
+          # Metaculus before spending and before posting, and stops at the balance floor.
+          uv run python main.py --mode "$MODE" --profile "$PROFILE" --runner cloud --min-balance-usd 15.50 $DRY_FLAG
+
+      - name: Keep the forecast record
+        if: always() && github.event_name != 'push'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cloud-run-${{ github.run_id }}
+          path: runs/captures.jsonl
+          if-no-files-found: ignore
+          retention-days: 90

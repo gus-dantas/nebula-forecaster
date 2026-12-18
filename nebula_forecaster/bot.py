@@ -48,7 +48,14 @@ from nebula_forecaster.aggregation import (
     fallback_parse_numeric_percentiles,
     raw_option_sum,
 )
-from nebula_forecaster.config import BotConfig, ModelSlot, check_openrouter_balance
+from nebula_forecaster.config import BotConfig, ModelSlot, check_openrouter_balance, money
+from nebula_forecaster.ownership import (
+    is_market_pulse,
+    may_post,
+    may_start,
+    minutes_since_open,
+    minutes_to_close,
+)
 from nebula_forecaster.prompts import (
     build_binary_prompt,
     build_date_prompt,
@@ -62,6 +69,31 @@ logger = logging.getLogger(__name__)
 _ACTIVE_SLOT: contextvars.ContextVar[ModelSlot | None] = contextvars.ContextVar(
     "nebula_active_slot", default=None
 )
+
+
+class QuestionSkipped(RuntimeError):
+    """The bot chose not to forecast this question now. A skip is not a failure."""
+
+
+class BalanceFloorReached(QuestionSkipped):
+    """Starting this question could take the shared key under the money floor."""
+
+
+def find_skip(exc: BaseException | None) -> QuestionSkipped | None:
+    """Find a QuestionSkipped inside the wrappers forecasting-tools puts around errors."""
+    seen: set[int] = set()
+    stack: list[BaseException | None] = [exc]
+    while stack:
+        item = stack.pop()
+        if item is None or id(item) in seen:
+            continue
+        seen.add(id(item))
+        if isinstance(item, QuestionSkipped):
+            return item
+        stack.extend(getattr(item, "exceptions", ()) or ())
+        stack.append(item.__cause__)
+        stack.append(item.__context__)
+    return None
 
 
 # A usable distribution needs several percentiles; one or two means the parser
@@ -203,6 +235,16 @@ class NebulaForecaster(ForecastBot):
         self._balance_cache: tuple[float, float | None] = (0.0, None)
         self._last_member_weights: dict[int, list[float]] = {}
         self._capture_context: dict[int, dict[str, Any]] = {}
+        # Questions being paid for right now: their cost is not in the balance reading yet.
+        self._inflight: set[int] = set()
+        self._floor_lock = asyncio.Lock()
+        # (minutes since open, minutes to close) when this run took each question.
+        self._started_at: dict[int, tuple[float | None, float | None]] = {}
+        # (post id, reason) for every question this run decided not to forecast.
+        self.skipped: list[tuple[int | None, str]] = []
+        # --claims-only: list what this runner would forecast now, without forecasting.
+        self.claims_only: bool = False
+        self.claimed: list[int | None] = []
 
         super().__init__(
             research_reports_per_question=1,
@@ -237,13 +279,136 @@ class NebulaForecaster(ForecastBot):
         first = self.bot_config.ensemble[0]
         return first.name, self._slot_llms[first.name]
 
+    # ---- who forecasts what: local machine or cloud workflow (see ownership.py) ----
+
+    def _guards_active(self) -> bool:
+        """Live double-forecast checks run for real posts and for any named runner."""
+        return self.bot_config.runner != "any" or (
+            bool(self.publish_reports_to_metaculus) and bool(self.skip_previously_forecasted_questions)
+        )
+
+    def _window_args(self, question: MetaculusQuestion) -> tuple[float | None, float | None, bool]:
+        return minutes_since_open(question), minutes_to_close(question), is_market_pulse(question)
+
+    def _fetch_live_question(self, post_id: int) -> MetaculusQuestion | None:
+        """Fresh copy of the question from Metaculus (blocking call; run it in a thread)."""
+        from forecasting_tools import MetaculusClient
+
+        fresh = MetaculusClient().get_question_by_post_id(post_id)
+        return fresh if isinstance(fresh, MetaculusQuestion) else None
+
+    async def _forecast_already_posted(self, question: MetaculusQuestion) -> bool:
+        """True when Metaculus now shows a forecast from this account on the question.
+
+        The other runner may have posted after this run listed the question. When the
+        check itself fails we go on: a missed question costs more than a rare repeat.
+        """
+        post_id = question.id_of_post
+        if not post_id:
+            return False
+        try:
+            fresh = await asyncio.wait_for(
+                asyncio.to_thread(self._fetch_live_question, int(post_id)), timeout=45
+            )
+        except Exception as exc:
+            logger.warning("Live forecast check failed for post %s: %s", post_id, exc)
+            return False
+        return bool(fresh is not None and fresh.already_forecasted)
+
+    def _note_skip(self, question: MetaculusQuestion, reason: str) -> None:
+        self.skipped.append((question.id_of_post, reason))
+        logger.info("Skip post %s: %s", question.id_of_post, reason)
+
+    async def _claimable(self, questions: Sequence[MetaculusQuestion]) -> list[MetaculusQuestion]:
+        """Drop questions that belong to the other runner now, or already have a forecast."""
+        runner = self.bot_config.runner
+        mine: list[MetaculusQuestion] = []
+        for question in questions:
+            if self.skip_previously_forecasted_questions and question.already_forecasted:
+                mine.append(question)  # the base class drops it and logs the count
+                continue
+            age, to_close, market_pulse = self._window_args(question)
+            if not may_start(runner, age, to_close, market_pulse):
+                self._note_skip(
+                    question,
+                    f"outside the {runner} runner's window (open {age if age is None else round(age)} min, "
+                    f"closes in {to_close if to_close is None else round(to_close)} min)",
+                )
+                continue
+            self._started_at[self._qid(question)] = (age, to_close)
+            mine.append(question)
+        if not self._guards_active():
+            return mine
+        checks = await asyncio.gather(
+            *(
+                self._forecast_already_posted(q)
+                if not (self.skip_previously_forecasted_questions and q.already_forecasted)
+                else asyncio.sleep(0, result=False)
+                for q in mine
+            )
+        )
+        kept: list[MetaculusQuestion] = []
+        for question, posted in zip(mine, checks):
+            if posted:
+                self._note_skip(question, "a forecast is already on Metaculus (live check before spending)")
+            else:
+                kept.append(question)
+        return kept
+
+    async def forecast_questions(  # type: ignore[override]
+        self,
+        questions: Sequence[MetaculusQuestion],
+        return_exceptions: bool = False,
+    ) -> Any:
+        claim = await self._claimable(list(questions))
+        if self.claims_only:
+            # Diagnostic: say what this runner would take right now, then spend nothing.
+            for question in claim:
+                if self.skip_previously_forecasted_questions and question.already_forecasted:
+                    self._note_skip(question, "already forecast (question list)")
+                else:
+                    self.claimed.append(question.id_of_post)
+            return []
+        return await super().forecast_questions(claim, return_exceptions=return_exceptions)
+
+    async def _run_individual_question(self, question: MetaculusQuestion) -> Any:
+        try:
+            return await super()._run_individual_question(question)
+        finally:
+            # The spend of this question shows up in the next balance reading, not the cached one.
+            self._inflight.discard(self._qid(question))
+            self._balance_cache = (0.0, None)
+
+    async def _assert_may_post(self, question: MetaculusQuestion) -> None:
+        """Last check before a forecast is published: still our window, still no forecast."""
+        if not self._guards_active():
+            return
+        runner = self.bot_config.runner
+        age, to_close, market_pulse = self._window_args(question)
+        started_age, started_to_close = self._started_at.get(self._qid(question), (None, None))
+        if not may_post(
+            runner,
+            age,
+            to_close,
+            market_pulse,
+            started_age_min=started_age,
+            started_to_close_min=started_to_close,
+        ):
+            reason = f"finished after the {runner} runner's post deadline; leaving it to the other runner"
+            self._note_skip(question, reason)
+            raise QuestionSkipped(f"Skipping post {question.id_of_post}: {reason}.")
+        if await self._forecast_already_posted(question):
+            reason = "a forecast appeared on Metaculus while this run worked (live check before posting)"
+            self._note_skip(question, reason)
+            raise QuestionSkipped(f"Skipping post {question.id_of_post}: {reason}.")
+
     async def run_research(self, question: MetaculusQuestion) -> str:
         async with self._question_semaphore:
             secs_left = self._seconds_until_close(question)
             if secs_left is not None and secs_left < self.bot_config.min_seconds_before_close:
-                raise RuntimeError(
-                    f"Skipping question {question.id_of_post}: only {secs_left:.0f}s left before close."
-                )
+                reason = f"only {secs_left:.0f}s left before close"
+                self._note_skip(question, reason)
+                raise QuestionSkipped(f"Skipping question {question.id_of_post}: {reason}.")
             await self._assert_above_floor(question)
             fast_path = (
                 secs_left is not None
@@ -286,13 +451,22 @@ class NebulaForecaster(ForecastBot):
         floor = self.bot_config.min_balance_usd
         if floor <= 0:
             return
-        remaining = await self._spendable_balance()
         reserve = self.bot_config.per_question_reserve_usd
-        if remaining is not None and remaining < floor + reserve:
-            raise RuntimeError(
-                f"Balance floor: ${remaining:.2f} left is under ${floor:.2f} + ${reserve:.2f} "
-                f"reserve; not starting post {question.id_of_post}."
-            )
+        async with self._floor_lock:
+            remaining = await self._spendable_balance()
+            # Money already promised but not yet in the balance reading: questions this run
+            # is working on, plus one reserve for the other runner on the same key.
+            committed = reserve * len(self._inflight)
+            if self.bot_config.runner != "any":
+                committed += reserve
+            if remaining is not None and remaining - committed < floor + reserve:
+                reason = (
+                    f"Balance floor: {money(remaining)} left minus ${committed:.2f} in flight is under "
+                    f"${floor:.2f} + ${reserve:.2f} reserve"
+                )
+                self._note_skip(question, reason)
+                raise BalanceFloorReached(f"{reason}; not starting post {question.id_of_post}.")
+            self._inflight.add(self._qid(question))
 
     def _qid(self, question: MetaculusQuestion) -> int:
         return int(question.id_of_question or question.id_of_post or id(question))
@@ -385,7 +559,7 @@ class NebulaForecaster(ForecastBot):
             predictions=valid_predictions,
         )
 
-    def _record_capture(self, question: MetaculusQuestion, aggregate: Any) -> None:
+    def _record_capture(self, question: MetaculusQuestion, aggregate: Any, not_posted: str | None = None) -> None:
         """Append one row per forecast: every member value plus the aggregate and cost.
 
         These rows are the raw material for later calibration (e.g. Platt scaling) once
@@ -402,7 +576,9 @@ class NebulaForecaster(ForecastBot):
                 "question_id": question.id_of_question,
                 "question_type": type(question).__name__,
                 "profile": self.bot_config.profile,
-                "published": bool(self.publish_reports_to_metaculus),
+                "runner": self.bot_config.runner,
+                "published": bool(self.publish_reports_to_metaculus) and not_posted is None,
+                "not_posted_reason": not_posted,
                 "succeeded_members": ctx.get("members", []),
                 "error_count": len(errors),
                 "errors": [e[:300] for e in errors],
@@ -422,6 +598,11 @@ class NebulaForecaster(ForecastBot):
         question: MetaculusQuestion,
     ) -> PredictionTypes:
         aggregate = await self._aggregate_core(predictions, question)
+        try:
+            await self._assert_may_post(question)
+        except QuestionSkipped as skip:
+            self._record_capture(question, aggregate, not_posted=str(skip))
+            raise
         self._record_capture(question, aggregate)
         return aggregate
 

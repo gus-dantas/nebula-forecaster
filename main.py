@@ -16,12 +16,15 @@ import dotenv
 import httpx
 from forecasting_tools import MetaculusClient, MonetaryCostManager
 
-from nebula_forecaster.bot import NebulaForecaster
+from nebula_forecaster.bot import NebulaForecaster, find_skip
+from nebula_forecaster.cloud_gate import cloud_armed_now
 from nebula_forecaster.config import (
     DEFAULT_MIN_BALANCE_USD,
     DEFAULT_PROFILE,
+    balance_for_log,
     build_config,
     check_openrouter_balance,
+    money,
 )
 
 dotenv.load_dotenv()
@@ -82,6 +85,21 @@ def _discover_active_tournaments(client: MetaculusClient) -> list[int | str]:
     except Exception as exc:
         logger.debug("Tournament auto-discovery skipped: %s", exc)
     return tournaments
+
+
+def _annotate(level: str, message: str) -> None:
+    """Show a line on the GitHub Actions run page (no effect anywhere else)."""
+    if os.getenv("GITHUB_ACTIONS") == "true":
+        print(f"::{level}::{message}", flush=True)
+
+
+def split_outcomes(reports: list) -> tuple[list, list, list]:
+    """(posted reports, skips, real failures). A skip is a choice, not an error."""
+    done = [r for r in reports if not isinstance(r, BaseException)]
+    errors = [r for r in reports if isinstance(r, BaseException)]
+    skips = [r for r in errors if find_skip(r) is not None]
+    failures = [r for r in errors if find_skip(r) is None]
+    return done, skips, failures
 
 
 def _check_required_env(dry_run: bool) -> None:
@@ -186,7 +204,7 @@ def summarize_question_costs(reports: list) -> tuple[int, float, float]:
 async def _run(args: argparse.Namespace) -> int:
     if args.check_balance:
         bal = await check_openrouter_balance()
-        logger.info("OpenRouter key status: %s", bal)
+        logger.info("OpenRouter key status: %s", balance_for_log(bal, DEFAULT_MIN_BALANCE_USD))
         return 0 if bal.get("status") == "ok" else 1
 
     _check_required_env(dry_run=args.dry_run)
@@ -194,37 +212,55 @@ async def _run(args: argparse.Namespace) -> int:
         profile=args.profile,
         max_run_cost_usd=args.max_cost_usd,
         min_balance_usd=args.min_balance_usd,
+        runner=args.runner,
     )
     floor = config.min_balance_usd
+    logger.info("Runner: %s (see nebula_forecaster/ownership.py).", config.runner)
+
+    if config.runner == "cloud" and not args.dry_run and not args.claims_only:
+        # The cloud forecasts only once the local machine had time to notice it is on.
+        armed, why = await asyncio.to_thread(cloud_armed_now)
+        logger.info("Cloud gate: %s", why)
+        if not armed:
+            _annotate("notice", f"runner=cloud forecasts=0 ({why})")
+            return 0
 
     bal = await check_openrouter_balance()
-    logger.info("OpenRouter credit balance check: %s", bal)
+    logger.info("OpenRouter credit balance check: %s", balance_for_log(bal, floor))
     start_usage = bal.get("usage") if isinstance(bal.get("usage"), (int, float)) else None
     remaining = bal.get("effective_remaining")
     if isinstance(remaining, (int, float)) and remaining < floor:
-        logger.error(
-            "OpenRouter spendable balance ($%.2f) is below the $%.2f safety floor "
-            "(key limit_remaining=%s, account_remaining=%s, is_free_tier=%s); aborting.",
-            remaining,
+        # Planned stop, not a crash: nothing is spent and the run ends cleanly. The local
+        # routine raises the "balance_near_floor" alert; in the cloud the run page shows it.
+        logger.warning(
+            "OpenRouter spendable balance (%s) is below the $%.2f safety floor "
+            "(key limit_remaining=%s, account_remaining=%s, is_free_tier=%s); "
+            "not forecasting, nothing spent.",
+            money(remaining),
             floor,
-            bal.get("limit_remaining"),
-            bal.get("account_remaining"),
+            money(bal.get("limit_remaining")),
+            money(bal.get("account_remaining")),
             bal.get("is_free_tier"),
         )
-        return 1
+        _annotate(
+            "warning",
+            f"Balance floor reached: spendable balance is under ${floor:.2f}. No forecasts until it rises.",
+        )
+        return 0
 
     bot = NebulaForecaster(
         config=config,
-        publish_reports_to_metaculus=not args.dry_run,
+        publish_reports_to_metaculus=not (args.dry_run or args.claims_only),
         skip_previously_forecasted_questions=(args.mode != "test_questions"),
     )
+    bot.claims_only = bool(args.claims_only)
     client = MetaculusClient()
 
     reports = []
     with MonetaryCostManager(config.max_run_cost_usd) as cost_manager:
         if args.only_posts:
             questions = [client.get_question_by_post_id(pid) for pid in args.only_posts]
-            bot.skip_previously_forecasted_questions = False
+            bot.skip_previously_forecasted_questions = bool(args.claims_only)
             reports = await bot.forecast_questions(questions, return_exceptions=True)
         elif args.mode == "tournament":
             tournaments = _discover_active_tournaments(client)
@@ -250,8 +286,8 @@ async def _run(args: argparse.Namespace) -> int:
                         break
                     if isinstance(mid_rem, (int, float)) and mid_rem < floor:
                         logger.warning(
-                            "OpenRouter spendable balance ($%.2f) dropped below the $%.2f safety floor; stopping.",
-                            mid_rem,
+                            "OpenRouter spendable balance (%s) dropped below the $%.2f safety floor; stopping.",
+                            money(mid_rem),
                             floor,
                         )
                         break
@@ -293,9 +329,7 @@ async def _run(args: argparse.Namespace) -> int:
             len(reports),
             cost_manager.current_usage,
             f"${real_spent:.4f}" if real_spent is not None else "n/a",
-            f"${end_bal.get('effective_remaining'):.2f}"
-            if isinstance(end_bal.get("effective_remaining"), (int, float))
-            else "n/a",
+            money(end_bal.get("effective_remaining")),
         )
 
     n_cost, total_cost, mean_cost = summarize_question_costs(reports)
@@ -305,9 +339,37 @@ async def _run(args: argparse.Namespace) -> int:
         total_cost,
         mean_cost,
     )
-    bot.log_report_summary(reports)
-    failures = [r for r in reports if isinstance(r, BaseException)]
-    if failures and len(failures) == len(reports):
+    done, skips, failures = split_outcomes(reports)
+    # Skips are choices, not errors: keep them out of the error list. The exit code below
+    # decides success, so the library summary only logs.
+    skip_ids = {id(r) for r in skips}
+    bot.log_report_summary([r for r in reports if id(r) not in skip_ids], raise_errors=False)
+    for post_id, reason in bot.skipped:
+        logger.info("Skipped post %s: %s", post_id, reason)
+    if args.claims_only:
+        logger.info(
+            "CLAIMS ONLY (nothing forecast, nothing spent): runner %s would forecast %d post(s) now: %s",
+            config.runner,
+            len(bot.claimed),
+            sorted(p for p in bot.claimed if p is not None),
+        )
+        return 0
+    logger.info(
+        "Outcome: %d forecast(s) %s, %d skipped, %d failed.",
+        len(done),
+        "computed (dry run)" if args.dry_run else "posted",
+        len(bot.skipped),
+        len(failures),
+    )
+    _annotate(
+        "notice",
+        f"runner={config.runner} forecasts={len(done)} skipped={len(bot.skipped)} failed={len(failures)}",
+    )
+    if any("Balance floor" in reason for _, reason in bot.skipped):
+        _annotate("warning", "Balance floor reached during the run: some questions were not started.")
+    if failures:
+        _annotate("error", f"{len(failures)} question(s) failed; see the log.")
+    if failures and not done:
         return 1
     return 0
 
@@ -335,6 +397,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=f"Model ensemble budget profile (default: {DEFAULT_PROFILE}).",
     )
     parser.add_argument(
+        "--runner",
+        choices=["any", "local", "cloud"],
+        default=None,
+        help=(
+            "Which machine this is. local and cloud split every question by time so the two "
+            "never forecast the same one (default: env NEBULA_RUNNER or any = no split)."
+        ),
+    )
+    parser.add_argument(
         "--min-balance-usd",
         type=float,
         default=None,
@@ -353,6 +424,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--dry-run",
         action="store_true",
         help="Run research and forecasting without publishing predictions to Metaculus.",
+    )
+    parser.add_argument(
+        "--claims-only",
+        action="store_true",
+        help="List which open questions this runner would forecast right now, then stop. Costs nothing.",
     )
     parser.add_argument(
         "--only-posts",
@@ -382,7 +458,7 @@ if __name__ == "__main__":
     )
     cli_args = parse_args()
     # Only live (publishing) runs need the lock; dry runs and balance checks never block them.
-    needs_lock = not (cli_args.check_balance or cli_args.dry_run)
+    needs_lock = not (cli_args.check_balance or cli_args.dry_run or cli_args.claims_only)
     lock = _acquire_run_lock() if needs_lock else None
     if needs_lock and lock is None:
         logger.info("Another Nebula Forecaster run holds %s; exiting without work.", LOCK_PATH)

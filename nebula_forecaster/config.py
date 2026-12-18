@@ -59,6 +59,8 @@ class BotConfig:
     binary_clip_max: float = 0.98
     min_balance_usd: float = DEFAULT_MIN_BALANCE_USD
     per_question_reserve_usd: float = 0.40
+    # Which machine this run is: "local", "cloud", or "any" (no split). See ownership.py.
+    runner: str = "any"
     enable_news_rss: bool = True
     mc_prob_floor: float = 0.005
     max_concurrent_questions: int = 3
@@ -205,10 +207,15 @@ def build_config(
     profile: BudgetProfile = DEFAULT_PROFILE,
     max_run_cost_usd: float | None = None,
     min_balance_usd: float | None = None,
+    runner: str | None = None,
 ) -> BotConfig:
     """Create a BotConfig from a named budget profile and environment overrides."""
     if profile not in PROFILES:
         raise ValueError(f"Unknown profile {profile!r}. Choose from {list(PROFILES)}.")
+
+    runner_name = (runner or os.getenv("NEBULA_RUNNER") or "any").strip().lower()
+    if runner_name not in ("any", "local", "cloud"):
+        raise ValueError(f"Unknown runner {runner_name!r}. Choose any, local or cloud.")
 
     cost_cap = (
         max_run_cost_usd
@@ -237,6 +244,7 @@ def build_config(
             if min_balance_usd is not None
             else float(os.getenv("NEBULA_MIN_BALANCE_USD", str(DEFAULT_MIN_BALANCE_USD)))
         ),
+        runner=runner_name,
     )
 
 
@@ -246,6 +254,27 @@ def has_asknews_credentials() -> bool:
         os.getenv("ASKNEWS_API_KEY")
         or (os.getenv("ASKNEWS_CLIENT_ID") and os.getenv("ASKNEWS_SECRET"))
     )
+
+
+def on_public_ci() -> bool:
+    """True inside GitHub Actions, where the run log of a public repository is public."""
+    return os.getenv("GITHUB_ACTIONS") == "true"
+
+
+def money(value: object) -> str:
+    """An account amount for a log line: hidden on public CI logs, plain elsewhere."""
+    if not isinstance(value, (int, float)):
+        return "n/a"
+    return "$(hidden)" if on_public_ci() else f"${value:.2f}"
+
+
+def balance_for_log(bal: dict, floor: float) -> str:
+    """The balance reading for a log line: never the key label, no amounts on public CI."""
+    remaining = bal.get("effective_remaining")
+    if on_public_ci():
+        above = remaining >= floor if isinstance(remaining, (int, float)) else "unknown"
+        return f"status={bal.get('status')} above_floor={above}"
+    return str({k: v for k, v in bal.items() if k != "label"})
 
 
 async def check_openrouter_balance(api_key: str | None = None) -> dict[str, float | str | bool | None]:

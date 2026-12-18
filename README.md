@@ -19,7 +19,7 @@ Open-source, fully autonomous AI forecasting bot built for the [Metaculus Future
   - **Numeric / discrete / date:** pointwise weighted mean of member CDFs plus a 1.5% uniform tail-humility component
 - **Robust parsing:** structured extraction (`gpt-6-luna-pro`), then tolerant regex fallbacks (markdown, `P10 = ...`, `10th percentile`, currency, scientific notation, unicode minus), then a cheap reformat re-ask before a member is dropped.
 - **Calibration log:** `runs/captures.jsonl` stores every member forecast, the aggregate, errors, research size and per-question cost, for later recalibration once questions resolve.
-- **Money and run guardrails:** per-run cost cap (`MonetaryCostManager`), a spendable-balance floor (`--min-balance-usd`, default 15.50) checked at start, between tournaments and before every question, close-time gates, and a run lock so overlapping schedules never double-forecast.
+- **Money and run guardrails:** per-run cost cap (`MonetaryCostManager`), a spendable-balance floor (`--min-balance-usd`, default 15.50) checked at start, between tournaments and before every question, close-time gates, a run lock so overlapping schedules never double-forecast, and a time split between a local and a cloud runner (below).
 
 ## Quickstart
 
@@ -43,6 +43,30 @@ Run live on active tournaments (seasonal FutureEval + MiniBench + Market Pulse):
 ```bash
 uv run python main.py --mode tournament --profile standard --min-balance-usd 15.5
 ```
+
+## Two runners: a local machine and the cloud workflow
+
+Question windows are three hours long, so one machine that goes offline misses questions.
+The bot can run in two places at once, on the same Metaculus account and OpenRouter key,
+without ever forecasting a question twice:
+
+| Question age (minutes) | 0 to 30 | 40 to 125 | 140 and later |
+| --- | --- | --- | --- |
+| Who may start a forecast | local | cloud | local (rescue) |
+| Must be posted before | 38 | 138 | close |
+
+- **Time split** (`nebula_forecaster/ownership.py`): each runner only starts questions in its own slice and must post inside it. The gaps are longer than the slack, so a slow run cannot post into the other slice. Market Pulse uses minutes before the close.
+- **Live check:** right before spending and right before posting, the runner re-reads the question and skips it when a forecast is already there.
+- **Handshake** (`nebula_forecaster/cloud_gate.py`): the cloud workflow forecasts nothing in its first 90 minutes, and the local machine follows the split as soon as it sees a live cloud run in the public run list. If GitHub cannot be read, both take the safe side.
+- **Money:** both stop at the balance floor (15.50 by default) and each keeps a reserve for the question the other may be paying for. Below the floor a run ends cleanly with a warning.
+
+Run as one of them with `--runner local` or `--runner cloud` (default `any`: no split). To see what a runner would forecast right now, at no cost:
+
+```bash
+uv run python main.py --runner cloud --claims-only
+```
+
+The cloud workflow is `.github/workflows/forecast.yml`. It needs the repository secrets `METACULUS_TOKEN` and `OPENROUTER_API_KEY` (`ASKNEWS_API_KEY` is optional), and it runs on schedule only when the repository variable `ENABLE_SCHEDULE` is `true`. Its first step prints which secrets are set, by name only. Public run logs never show account balances.
 
 ## License
 

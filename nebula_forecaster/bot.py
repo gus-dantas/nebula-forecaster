@@ -290,11 +290,17 @@ class NebulaForecaster(ForecastBot):
     def _window_args(self, question: MetaculusQuestion) -> tuple[float | None, float | None, bool]:
         return minutes_since_open(question), minutes_to_close(question), is_market_pulse(question)
 
-    def _fetch_live_question(self, post_id: int) -> MetaculusQuestion | None:
-        """Fresh copy of the question from Metaculus (blocking call; run it in a thread)."""
+    def _fetch_live_question(self, post_id: int, question_id: int | None = None) -> MetaculusQuestion | None:
+        """Fresh copy of the question from Metaculus (blocking call; run it in a thread).
+
+        A group post (every Market Pulse question) holds several questions: the one with
+        `question_id` is returned, or None when it is not there.
+        """
         from forecasting_tools import MetaculusClient
 
-        fresh = MetaculusClient().get_question_by_post_id(post_id)
+        fresh = MetaculusClient().get_question_by_post_id(post_id, group_question_mode="unpack_subquestions")
+        if isinstance(fresh, list):
+            fresh = next((q for q in fresh if question_id is not None and q.id_of_question == question_id), None)
         return fresh if isinstance(fresh, MetaculusQuestion) else None
 
     async def _forecast_already_posted(self, question: MetaculusQuestion) -> bool:
@@ -308,7 +314,8 @@ class NebulaForecaster(ForecastBot):
             return False
         try:
             fresh = await asyncio.wait_for(
-                asyncio.to_thread(self._fetch_live_question, int(post_id)), timeout=45
+                asyncio.to_thread(self._fetch_live_question, int(post_id), question.id_of_question),
+                timeout=45,
             )
         except Exception as exc:
             logger.warning("Live forecast check failed for post %s: %s", post_id, exc)

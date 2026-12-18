@@ -152,7 +152,7 @@ async def test_live_check_stops_a_question_the_other_runner_already_forecast(tmp
     with patch.object(NebulaForecaster, "_fetch_live_question", return_value=fresh) as fetch:
         reports = await bot.forecast_questions([_question(age_min=60)], return_exceptions=True)
     assert reports == []
-    fetch.assert_called_once_with(99801)
+    fetch.assert_called_once_with(99801, 99801)
     assert "already on Metaculus" in bot.skipped[0][1]
     assert all(llm.invoke.await_count == 0 for llm in bot._slot_llms.values())
 
@@ -560,3 +560,29 @@ def test_discovery_adds_a_new_season_and_skips_ended_and_human_tournaments(monke
     )
     found = main._discover_active_tournaments(client)
     assert found == [33121, "minibench", "market-pulse-26q4", "spring-aib-2027", "market-pulse-27q1"]
+
+
+def test_live_check_reads_the_right_question_inside_a_group_post(tmp_path) -> None:
+    """Market Pulse posts are groups: the check used to fail on them (seen live on post 46010)."""
+    bot = _bot(tmp_path, "cloud")
+    still_open, done = _question(post_id=46010), _question(post_id=46010)
+    still_open.id_of_question, still_open.already_forecasted = 46247, False
+    done.id_of_question, done.already_forecasted = 47222, True
+    calls: list[tuple] = []
+
+    def fake_get(self, post_id, group_question_mode="exclude"):
+        calls.append((post_id, group_question_mode))
+        return [still_open, done]
+
+    with patch("forecasting_tools.MetaculusClient.get_question_by_post_id", new=fake_get):
+        assert bot._fetch_live_question(46010, 47222).already_forecasted is True
+        assert bot._fetch_live_question(46010, 46247).already_forecasted is False
+        assert bot._fetch_live_question(46010, 99999) is None
+        assert bot._fetch_live_question(46010) is None
+    assert calls[0] == (46010, "unpack_subquestions")
+
+    def fake_single(self, post_id, group_question_mode="exclude"):
+        return done
+
+    with patch("forecasting_tools.MetaculusClient.get_question_by_post_id", new=fake_single):
+        assert bot._fetch_live_question(47043, 47222) is done

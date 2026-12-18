@@ -232,7 +232,10 @@ class NebulaForecaster(ForecastBot):
         )
         self._question_semaphore = asyncio.Semaphore(config.max_concurrent_questions)
         self._balance_lock = asyncio.Lock()
-        self._balance_cache: tuple[float, float | None] = (0.0, None)
+        # "Never read" must be -inf, not 0: time.monotonic() counts from boot, so on a
+        # machine that started under a minute ago 0 would look like a fresh reading of
+        # None and the floor check would be skipped.
+        self._balance_cache: tuple[float, float | None] = (float("-inf"), None)
         self._last_member_weights: dict[int, list[float]] = {}
         self._capture_context: dict[int, dict[str, Any]] = {}
         # Questions being paid for right now: their cost is not in the balance reading yet.
@@ -377,7 +380,7 @@ class NebulaForecaster(ForecastBot):
         finally:
             # The spend of this question shows up in the next balance reading, not the cached one.
             self._inflight.discard(self._qid(question))
-            self._balance_cache = (0.0, None)
+            self._balance_cache = (float("-inf"), None)
 
     async def _assert_may_post(self, question: MetaculusQuestion) -> None:
         """Last check before a forecast is published: still our window, still no forecast."""

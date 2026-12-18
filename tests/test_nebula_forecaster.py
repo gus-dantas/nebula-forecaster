@@ -696,6 +696,24 @@ async def test_balance_floor_refuses_new_questions(tmp_path) -> None:
             await bot.forecast_question(_make_binary_question())
 
 
+@pytest.mark.asyncio
+async def test_balance_floor_also_works_on_a_machine_that_just_booted(tmp_path) -> None:
+    """time.monotonic() counts from boot: a cloud machine can be under 60 s old."""
+    config = _with_captures(build_config(profile="eco", min_balance_usd=15.5), tmp_path, "cap_boot.jsonl")
+    bot = NebulaForecaster(config=config, publish_reports_to_metaculus=False)
+    with (
+        patch("nebula_forecaster.bot.time.monotonic", return_value=12.0),
+        patch(
+            "nebula_forecaster.bot.check_openrouter_balance",
+            AsyncMock(return_value={"effective_remaining": 15.60}),
+        ) as balance,
+    ):
+        assert await bot._spendable_balance() == pytest.approx(15.60)
+        with pytest.raises(Exception, match="floor"):
+            await bot._assert_above_floor(_make_binary_question())
+    assert balance.await_count == 1  # really read, then cached
+
+
 def test_run_lock_is_exclusive(tmp_path) -> None:
     import main
 

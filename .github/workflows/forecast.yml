@@ -6,9 +6,10 @@ run-name: ${{ github.event_name == 'push' && 'Secrets check' || (inputs.dry_run 
 
 on:
   schedule:
-    # Every 15 minutes, away from :00 and :30. GitHub delays or drops scheduled runs at
-    # busy minutes: "*/30" fired only 1 to 5 times a day here (10 to 18 Dec 2026).
-    - cron: "7,22,37,52 * * * *"
+    # GitHub drops most scheduled runs here: "*/30" fired 1 to 5 times a day (10 to 18 Dec
+    # 2026). So the schedule is only the way the chain starts again; the "chain" job below
+    # is what keeps the runs coming. Many ticks, away from :00 and :30, give more chances.
+    - cron: "3-58/5 * * * *"
   push:
     # A change of this file starts one run that only reports which secrets exist.
     branches: [main]
@@ -49,15 +50,21 @@ permissions:
 
 jobs:
   forecast:
-    # Scheduled runs stay off until the repository variable ENABLE_SCHEDULE is "true".
-    if: github.event_name != 'schedule' || vars.ENABLE_SCHEDULE == 'true'
+    # Scheduled runs and chain runs (started by github-actions[bot]) stay off until the
+    # repository variable ENABLE_SCHEDULE is "true". A run started by a person always runs.
+    if: >-
+      vars.ENABLE_SCHEDULE == 'true' ||
+      (github.event_name != 'schedule' && github.triggering_actor != 'github-actions[bot]')
     runs-on: ubuntu-latest
     timeout-minutes: 25
     concurrency:
       group: nebula-forecaster-run
       cancel-in-progress: false
+    outputs:
+      secrets_ok: ${{ steps.secrets.outputs.ok }}
     steps:
       - name: Check secrets by name (values are never shown)
+        id: secrets
         env:
           # Only "yes" or "no" reaches this step, never a secret value.
           HAS_METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN != '' && 'yes' || 'no' }}
@@ -72,12 +79,15 @@ jobs:
           echo "ENABLE_SCHEDULE is true: $SCHEDULE_ON"
           echo "::notice::secrets METACULUS_TOKEN=$HAS_METACULUS_TOKEN OPENROUTER_API_KEY=$HAS_OPENROUTER_API_KEY ASKNEWS_API_KEY=$HAS_ASKNEWS_API_KEY schedule_on=$SCHEDULE_ON"
           if [ "$HAS_METACULUS_TOKEN" = "no" ] || [ "$HAS_OPENROUTER_API_KEY" = "no" ]; then
+            echo "ok=no" >> "$GITHUB_OUTPUT"
             if [ "$EVENT" = "push" ]; then
               echo "::warning::A required secret is missing. Add it under Settings > Secrets and variables > Actions."
             else
               echo "::error::A required secret is missing. Add it under Settings > Secrets and variables > Actions."
               exit 1
             fi
+          else
+            echo "ok=yes" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Checkout repository
@@ -122,3 +132,29 @@ jobs:
           path: runs/captures.jsonl
           if-no-files-found: ignore
           retention-days: 90
+
+  chain:
+    # Asks GitHub for the next live run about 10 minutes after this one, because the
+    # schedule above is not reliable (see nebula_forecaster/chain.py for the rules).
+    # Off for the secrets check, for dry runs, when a required secret is missing (no loop
+    # of failed runs), and whenever ENABLE_SCHEDULE is not "true".
+    needs: forecast
+    if: >-
+      always() && vars.ENABLE_SCHEDULE == 'true' && github.event_name != 'push' && !inputs.dry_run
+      && needs.forecast.outputs.secrets_ok == 'yes'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # A wait timer on this environment does the waiting without holding a machine. If the
+    # timer is missing, chain.py sleeps instead, so runs can never follow each other fast.
+    environment: chain-wait
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Request the next run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 nebula_forecaster/chain.py

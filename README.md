@@ -68,6 +68,8 @@ uv run python main.py --runner cloud --claims-only
 
 The cloud workflow is `.github/workflows/forecast.yml`. It needs the repository secrets `METACULUS_TOKEN` and `OPENROUTER_API_KEY` (`ASKNEWS_API_KEY` is optional), and it runs on schedule only when the repository variable `ENABLE_SCHEDULE` is `true`. Its first step prints which secrets are set, by name only. Public run logs never show account balances.
 
+**How the cloud keeps running.** GitHub's `schedule` trigger is not reliable enough for questions that stay open 3 hours: here it fired 1 to 5 times a day. So each live run ends with a `chain` job that asks GitHub for the next run about 10 minutes later (`nebula_forecaster/chain.py`). Only the newest active live run asks, so scheduled runs and the chain never multiply. The wait is a 10-minute wait timer on the `chain-wait` environment; without the timer the job sleeps instead, so runs never follow each other fast. The chain stops when `ENABLE_SCHEDULE` is not `true`, when a required secret is missing, and after a dry run. The schedule stays as the way a broken chain starts again.
+
 ## License
 
 MIT

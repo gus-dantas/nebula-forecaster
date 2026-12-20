@@ -27,6 +27,7 @@ from nebula_forecaster.config import (
     money,
 )
 from nebula_forecaster.ownership import is_bot_prize_tournament, scoring_deadline
+from nebula_forecaster.tournament_switch import Switch, load_switch
 
 dotenv.load_dotenv()
 logger = logging.getLogger(__name__)
@@ -82,6 +83,26 @@ def _discover_active_tournaments(client: MetaculusClient) -> list[int | str]:
     except Exception as exc:
         logger.debug("Tournament auto-discovery skipped: %s", exc)
     return tournaments
+
+
+def apply_tournament_switch(
+    tournaments: list[int | str], switch: Switch | None = None
+) -> tuple[list[int | str], list[tuple[int | str, str]]]:
+    """(tournaments to forecast, [(tournament switched off, reason)]) from `tournaments.toml`.
+
+    The file is read again on every run, so flipping a line takes effect on the next cycle
+    of each runner. A tournament that is off is never listed: it costs nothing.
+    """
+    switch = switch or load_switch()
+    playing: list[int | str] = []
+    paused: list[tuple[int | str, str]] = []
+    for tid in tournaments:
+        mode, why = switch.decide(tid)
+        if mode == "on":
+            playing.append(tid)
+        else:
+            paused.append((tid, why))
+    return playing, paused
 
 
 def _annotate(level: str, message: str) -> None:
@@ -189,6 +210,24 @@ def _acquire_run_lock(path: Path = LOCK_PATH):
     return handle
 
 
+def questions_for_posts(client: MetaculusClient, post_ids: list[int]) -> list:
+    """Questions of the given posts. A group post gives its open sub-questions.
+
+    A group post (every Market Pulse question) holds several questions, and the plain
+    lookup raises on it; here its sub-questions are unpacked and the closed ones dropped.
+    """
+    questions: list = []
+    for pid in post_ids:
+        found = client.get_question_by_post_id(pid, group_question_mode="unpack_subquestions")
+        if isinstance(found, list):
+            open_now = [q for q in found if str(getattr(q.state, "value", q.state)).lower() == "open"]
+            logger.info("Post %s is a group: %d of %d sub-question(s) open.", pid, len(open_now), len(found))
+            questions.extend(open_now)
+        else:
+            questions.append(found)
+    return questions
+
+
 def summarize_question_costs(reports: list) -> tuple[int, float, float]:
     """(count, total, mean) of per-question cost from successful ForecastReports."""
     costs = [
@@ -259,11 +298,18 @@ async def _run(args: argparse.Namespace) -> int:
     reports = []
     with MonetaryCostManager(config.max_run_cost_usd) as cost_manager:
         if args.only_posts:
-            questions = [client.get_question_by_post_id(pid) for pid in args.only_posts]
+            questions = questions_for_posts(client, args.only_posts)
             bot.skip_previously_forecasted_questions = bool(args.claims_only)
             reports = await bot.forecast_questions(questions, return_exceptions=True)
         elif args.mode == "tournament":
-            tournaments = _discover_active_tournaments(client)
+            tournaments, paused = apply_tournament_switch(_discover_active_tournaments(client))
+            for tid, why in paused:
+                logger.info("Tournament %s is switched off in tournaments.toml (%s); not forecasting it.", tid, why)
+            if paused:
+                _annotate(
+                    "notice",
+                    "Switched off in tournaments.toml: " + ", ".join(str(tid) for tid, _ in paused),
+                )
             for tid in tournaments:
                 logger.info("Checking tournament %s...", tid)
                 batch = await _forecast_tournament(bot, client, tid, config)

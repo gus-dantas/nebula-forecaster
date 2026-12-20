@@ -586,3 +586,139 @@ def test_live_check_reads_the_right_question_inside_a_group_post(tmp_path) -> No
 
     with patch("forecasting_tools.MetaculusClient.get_question_by_post_id", new=fake_single):
         assert bot._fetch_live_question(47043, 47222) is done
+
+
+def test_only_posts_unpacks_a_group_post_and_keeps_open_questions() -> None:
+    single = SimpleNamespace(state="open", id_of_question=1)
+    open_sub = SimpleNamespace(state=SimpleNamespace(value="open"), id_of_question=2)
+    closed_sub = SimpleNamespace(state=SimpleNamespace(value="closed"), id_of_question=3)
+    calls: list[tuple[int, str]] = []
+
+    class FakeClient:
+        def get_question_by_post_id(self, post_id: int, group_question_mode: str = "exclude"):
+            calls.append((post_id, group_question_mode))
+            return single if post_id == 10 else [open_sub, closed_sub]
+
+    got = main.questions_for_posts(FakeClient(), [10, 20])  # type: ignore[arg-type]
+    assert got == [single, open_sub]
+    assert calls == [(10, "unpack_subquestions"), (20, "unpack_subquestions")]
+
+
+# --------------------------------------------------------------------------- tournament switch
+
+
+def _switch(text: str):
+    from nebula_forecaster.tournament_switch import parse_switch
+
+    return parse_switch(text)
+
+
+SWITCH_TEXT = """
+default = "off"
+
+[[rule]]
+match = ["fall-futureeval-2026"]
+mode = "off"
+why = "payout out of reach"
+
+[[rule]]
+match = "market-pulse-27q1"
+mode = "on"
+
+[[rule]]
+match = "market-pulse-*"
+mode = "off"
+
+[[rule]]
+match = "spring-*"
+mode = "on"
+"""
+
+
+def test_switch_first_match_wins_and_covers_the_season_number_and_its_slug() -> None:
+    switch = _switch(SWITCH_TEXT)
+    assert switch.decide("fall-futureeval-2026") == ("off", "payout out of reach")
+    assert switch.decide(33121)[0] == "off"  # the library names the same season by its number
+    assert switch.is_on("market-pulse-27q1")
+    assert not switch.is_on("market-pulse-26q4")
+    assert switch.is_on("Spring-AIB-2027")
+    assert switch.decide("minibench") == ("off", "no rule for this tournament: the default applies")
+
+
+def test_switch_that_is_broken_or_missing_turns_everything_off(tmp_path) -> None:
+    from nebula_forecaster.tournament_switch import load_switch
+
+    for text in ('default = "on"\n[[rule]]\nmatch = "x"\nmode = "maybe"\n', 'default = "sometimes"\n', "default = [on\n"):
+        switch = _switch(text)
+        assert switch.problem
+        assert not switch.is_on("spring-aib-2027")
+    missing = load_switch(tmp_path / "nope.toml")
+    assert missing.problem and not missing.is_on("minibench")
+    good = tmp_path / "t.toml"
+    good.write_text('default = "on"\n', encoding="utf-8")
+    assert load_switch(good).is_on("anything")
+
+
+def test_the_committed_switch_file_is_valid_and_reads_the_same_for_both_runners(monkeypatch) -> None:
+    """The cloud runner and the Mac read this same file; a typo in it would stop the bot."""
+    from nebula_forecaster.tournament_switch import SWITCH_FILE, load_switch
+
+    monkeypatch.delenv("NEBULA_TOURNAMENT_SWITCH_FILE", raising=False)
+    assert SWITCH_FILE.name == "tournaments.toml" and SWITCH_FILE.is_file()
+    switch = load_switch()
+    assert switch.problem == ""
+    for rule in switch.rules:
+        assert rule.why, f"rule {rule.patterns} needs a why"
+
+
+def test_tournament_run_skips_what_is_switched_off_and_takes_a_new_market_pulse(monkeypatch, tmp_path) -> None:
+    """Discovery of `market-pulse-27q1` to the bot, in one run, with the switch in between."""
+    now = datetime.now(UTC)
+    soon = (now + timedelta(days=90)).isoformat()
+    listing = [
+        {"id": 2, "slug": "market-pulse-27q1", "name": "Market Pulse Challenge 27Q1", "bot_leaderboard_status": "include", "forecasting_end_date": soon},
+    ]
+    monkeypatch.setenv("METACULUS_TOKEN", "test-token")
+    monkeypatch.setattr(main.httpx, "get", lambda *a, **k: SimpleNamespace(status_code=200, json=lambda: listing))
+    client = SimpleNamespace(
+        CURRENT_AI_COMPETITION_ID=33121, CURRENT_MINIBENCH_ID="minibench", CURRENT_MARKET_PULSE_ID="market-pulse-26q4"
+    )
+    found = main._discover_active_tournaments(client)
+    assert found == [33121, "minibench", "market-pulse-26q4", "market-pulse-27q1"]
+
+    playing, paused = main.apply_tournament_switch(found, _switch(SWITCH_TEXT))
+    assert playing == ["market-pulse-27q1"]
+    assert [tid for tid, _ in paused] == [33121, "minibench", "market-pulse-26q4"]
+
+    # The new quarter's group question, due in 8 hours, reaches the bot; one due in 3 days does not.
+    due = _question(post_id=50001, window_min=8 * 60)
+    later = _question(post_id=50002, window_min=3 * 24 * 60)
+    asked: list = []
+    client.get_all_open_questions_from_tournament = lambda tid: asked.append(tid) or [due, later]
+    sent: list = []
+
+    class FakeBot:
+        async def forecast_questions(self, questions, return_exceptions=True):
+            sent.extend(questions)
+            return ["report"]
+
+    config = SimpleNamespace(min_seconds_before_close=90, market_pulse_max_seconds_before_close=43200)
+    out = asyncio.run(main._forecast_tournament(FakeBot(), client, playing[0], config))
+    assert asked == ["market-pulse-27q1"] and out == ["report"]
+    assert [q.id_of_post for q in sent] == [50001]
+
+    # With everything off, nothing is listed and nothing can be spent.
+    playing, paused = main.apply_tournament_switch(found, _switch('default = "off"\n'))
+    assert playing == [] and len(paused) == 4
+
+
+def test_no_request_to_a_source_site_names_the_owner() -> None:
+    """The pages the bot reads must not be told who runs it (GitHub handle or repository)."""
+    from pathlib import Path
+
+    from nebula_forecaster import research
+
+    assert "gus" not in research.SOURCE_USER_AGENT.lower()
+    assert "github" not in research.SOURCE_USER_AGENT.lower()
+    source = Path(research.__file__).read_text(encoding="utf-8").lower()
+    assert "gus-dantas" not in source and "github.com/" not in source

@@ -1,0 +1,36 @@
+# Tournament switch: which tournaments the bot may spend money on.
+#
+# Read again on every cycle by both runners. The Mac reads this working copy at once;
+# the cloud runner reads the copy on GitHub, so a change reaches it after `git push`.
+# Rules are checked from top to bottom and the first match wins. `match` is a tournament
+# slug or id (lower case; `*` stands for any text). mode = "on" forecasts, mode = "off"
+# never lists the tournament, so it costs nothing.
+# This is a money control. It changes no model, prompt or aggregation.
+# A mistake in this file turns every tournament off (the safe side) and the run says why.
+#
+# The numbers behind each line were measured on the public leaderboards on 20 Dec 2026.
+
+# A tournament with no rule below. "off" because a new tournament is a new front: it needs
+# a written base rate, spending cap and stop rule before the first dollar. The Mac's
+# check script reports a new tournament in the cycle it appears.
+default = "off"
+
+[[rule]]
+match = ["fall-futureeval-2026", "33121"]
+mode = "on"
+why = "Fall 2026: no prize in reach, kept as a measurement. About 29 questions still to open (306 listed, 277 opened on 20 Dec), about US$4; every question opened in the last 21 days resolves before 20 Jan"
+
+[[rule]]
+match = "market-pulse-26q4"
+mode = "on"
+why = "Market Pulse 26Q4: no prize in reach, kept as a measurement. 7 sub-questions left, under US$1; the first scored reading of the bot on market questions"
+
+[[rule]]
+match = "market-pulse-*"
+mode = "off"
+why = "New Market Pulse quarter: off on the standard profile until the entry rule is met (MiniBench score above +10 per question, or the cheap profile approved)"
+
+[[rule]]
+match = "minibench*"
+mode = "off"
+why = "MiniBench: refused as a prize ticket on the standard profile (3.6% of outside bots paid in the last round); new rounds are a measurement on the cheap profile only"

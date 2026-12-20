@@ -29,6 +29,10 @@ from nebula_forecaster.prompts import build_research_prompt
 
 logger = logging.getLogger(__name__)
 
+# Sent to the pages and news feeds the bot reads. It names no person, account or
+# repository: outside sites have no need to know who runs the bot.
+SOURCE_USER_AGENT = "forecast-research-bot/0.2"
+
 URL_REGEX = re.compile(r"https?://[^\s\)\]>\"'`]+")
 FRED_REGEX = re.compile(r"fred\.stlouisfed\.org/series/([A-Za-z0-9_\-]+)", flags=re.I)
 
@@ -175,9 +179,7 @@ async def fetch_resolution_urls(
     if not urls:
         return ""
 
-    headers = {
-        "User-Agent": "NebulaForecaster/0.1 (+https://github.com/gus-dantas/nebula-forecaster)"
-    }
+    headers = {"User-Agent": SOURCE_USER_AGENT}
     sections: list[str] = []
     async with httpx.AsyncClient(timeout=8.0, follow_redirects=True, headers=headers) as client:
         for url in urls:
@@ -546,7 +548,7 @@ async def fetch_news_headlines(
     query = " ".join(terms)
     url = "https://news.google.com/rss/search"
     params = {"q": f"{query} when:{max_age_days}d", "hl": "en-US", "gl": "US", "ceid": "US:en"}
-    headers = {"User-Agent": "NebulaForecaster/0.2 (+https://github.com/gus-dantas/nebula-forecaster)"}
+    headers = {"User-Agent": SOURCE_USER_AGENT}
     try:
         async with httpx.AsyncClient(timeout=10.0, follow_redirects=True, headers=headers) as client:
             resp = await client.get(url, params=params)

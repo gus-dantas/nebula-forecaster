@@ -16,6 +16,12 @@ DEFAULT_PROFILE: BudgetProfile = "standard"
 # start, and stops between tournaments, once the spendable balance is at or below it.
 DEFAULT_MIN_BALANCE_USD = 15.50
 
+# Forecaster backend that replaces the ensemble with independent `claude -p` runs on a
+# Claude subscription (see agent_backend.py). "off" everywhere unless a run asks for it,
+# and main.py lets it run only as a dry run on given posts: it cannot post.
+AGENT_BACKENDS = ("off", "claude-cli")
+DEFAULT_AGENT_BACKEND = "off"
+
 
 @dataclass(frozen=True)
 class ModelSlot:
@@ -77,6 +83,8 @@ class BotConfig:
     enable_resolution_fetch: bool = True
     enable_asknews: bool = True
     captures_path: str = "runs/captures.jsonl"
+    # "off" (default) or "claude-cli". See AGENT_BACKENDS above.
+    agent_backend: str = DEFAULT_AGENT_BACKEND
 
 
 PROFILES: dict[BudgetProfile, tuple[ModelSlot, ...]] = {
@@ -260,10 +268,16 @@ def build_config(
     max_run_cost_usd: float | None = None,
     min_balance_usd: float | None = None,
     runner: str | None = None,
+    agent_backend: str | None = None,
 ) -> BotConfig:
     """Create a BotConfig from a named budget profile and environment overrides."""
     if profile not in PROFILES:
         raise ValueError(f"Unknown profile {profile!r}. Choose from {list(PROFILES)}.")
+
+    backend = agent_backend or os.getenv("NEBULA_AGENT_BACKEND") or DEFAULT_AGENT_BACKEND
+    backend = backend.strip().lower()
+    if backend not in AGENT_BACKENDS:
+        raise ValueError(f"Unknown agent backend {backend!r}. Choose from {list(AGENT_BACKENDS)}.")
 
     runner_name = (runner or os.getenv("NEBULA_RUNNER") or "any").strip().lower()
     if runner_name not in ("any", "local", "cloud"):
@@ -300,6 +314,7 @@ def build_config(
             else float(os.getenv("NEBULA_MIN_BALANCE_USD", str(DEFAULT_MIN_BALANCE_USD)))
         ),
         runner=runner_name,
+        agent_backend=backend,
     )
 
 

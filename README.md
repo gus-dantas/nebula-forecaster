@@ -70,6 +70,19 @@ The cloud workflow is `.github/workflows/forecast.yml`. It needs the repository 
 
 **How the cloud keeps running.** GitHub's `schedule` trigger is not reliable enough for questions that stay open 3 hours: here it fired 1 to 5 times a day. So each live run ends with a `chain` job that asks GitHub for the next run about 10 minutes later (`nebula_forecaster/chain.py`). Only the newest active live run asks, so scheduled runs and the chain never multiply. The wait is a 10-minute wait timer on the `chain-wait` environment; without the timer the job sleeps instead, so runs never follow each other fast. The chain stops when `ENABLE_SCHEDULE` is not `true`, when a required secret is missing, and after a dry run. The schedule stays as the way a broken chain starts again.
 
+## Experimental: an agent backend on a Claude subscription (off by default, dry run only)
+
+`--agent-backend claude-cli` (or `NEBULA_AGENT_BACKEND=claude-cli`) replaces the model ensemble with three independent runs of the `claude` command-line tool, signed in on the machine with a Claude subscription. Each run does its own web research (search and page reads only, resolution source first) and never sees a shared briefing; binary answers are combined by the median, numeric and multiple-choice answers by the usual mix.
+
+```bash
+uv run python main.py --agent-backend claude-cli --dry-run --only-posts 12345 67890
+```
+
+- **It cannot post.** `main.py` refuses to start the backend without `--dry-run` and `--only-posts`, and the forecaster class refuses to publish. With the setting off (the default in every profile) the live bot runs the same code as before.
+- **No secrets reach the tool:** it starts with a minimal environment (no API keys, no Metaculus token) and the prompt holds only the question. Text found on web pages is treated as data, never as instructions.
+- **Subscription guards** (`nebula_forecaster/agent_backend.py`): list-price caps per run, day and total, and a stop at 70% of the weekly usage window. When the tool reports a usage limit, the backend stops at once and writes the kill switch `runs/agent/agent.disabled`; it stays stopped until a person deletes that file. The questions left go to the `micro` profile (`--agent-fallback run`, also a dry run) or are only noted (`--agent-fallback record`).
+- Results go to the same captures file with `profile: "agent"`; every tool run is logged in `runs/agent/usage.jsonl` (seconds, searches, pages opened, list-price estimate).
+
 ## License
 
 MIT

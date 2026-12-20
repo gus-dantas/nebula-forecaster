@@ -5,10 +5,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import fcntl
+import json
 import logging
 import os
 import sys
 import time
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -20,8 +22,10 @@ from forecasting_tools import MetaculusClient, MonetaryCostManager
 from nebula_forecaster.bot import NebulaForecaster, find_skip
 from nebula_forecaster.cloud_gate import cloud_armed_now
 from nebula_forecaster.config import (
+    AGENT_BACKENDS,
     DEFAULT_MIN_BALANCE_USD,
     DEFAULT_PROFILE,
+    BotConfig,
     balance_for_log,
     build_config,
     check_openrouter_balance,
@@ -299,6 +303,52 @@ def summarize_question_costs(reports: list) -> tuple[int, float, float]:
     return len(costs), sum(costs), sum(costs) / len(costs)
 
 
+async def _run_agent_dry(args: argparse.Namespace, config: BotConfig) -> int:
+    """Dry run of the `claude -p` backend on the given posts. Nothing is posted.
+
+    Exit status: 0 done, 1 a question failed, 3 a subscription guard said not to start.
+    """
+    from nebula_forecaster import agent_backend
+    from nebula_forecaster.agent_forecaster import (
+        FALLBACK_PROFILE,
+        AgentForecaster,
+        agent_config,
+        forecast_with_fallback,
+    )
+
+    blocked = agent_backend.blocked_reason(agent_backend.read_usage(), datetime.now(UTC))
+    if blocked:
+        logger.warning("Agent backend not started: %s.", blocked)
+        return 3
+    started = datetime.now(UTC).isoformat(timespec="seconds")
+    questions = questions_for_posts(MetaculusClient(), args.only_posts)
+    bot = AgentForecaster(agent_config(config, config.captures_path))
+
+    def micro_bot() -> NebulaForecaster:
+        micro = build_config(
+            profile="micro",
+            max_run_cost_usd=config.max_run_cost_usd,
+            min_balance_usd=config.min_balance_usd,
+            runner=config.runner,
+            agent_backend="off",
+        )
+        micro = replace(micro, profile=FALLBACK_PROFILE, captures_path=config.captures_path)  # type: ignore[arg-type]
+        return NebulaForecaster(
+            config=micro,
+            publish_reports_to_metaculus=False,
+            skip_previously_forecasted_questions=False,
+        )
+
+    # OpenRouter money is used only by the parse rescue of a loose answer, or by `micro`.
+    with MonetaryCostManager(config.max_run_cost_usd):
+        summary = await forecast_with_fallback(
+            questions, bot, micro_bot, getattr(args, "agent_fallback", "run"), config.captures_path
+        )
+    summary.update(agent_backend.summarize_usage(agent_backend.read_usage(), started))
+    logger.info("Agent backend (dry run, nothing posted): %s", json.dumps(summary))
+    return 1 if summary["failed"] else 0
+
+
 async def _run(args: argparse.Namespace) -> int:
     if args.check_balance:
         bal = await check_openrouter_balance()
@@ -311,7 +361,16 @@ async def _run(args: argparse.Namespace) -> int:
         max_run_cost_usd=args.max_cost_usd,
         min_balance_usd=args.min_balance_usd,
         runner=args.runner,
+        agent_backend=getattr(args, "agent_backend", None),
     )
+    if config.agent_backend != "off" and not (args.dry_run and args.only_posts):
+        # The backend uses a person's Claude subscription. Until its owner allows live use
+        # it runs only as a dry run on named posts, so it can post nothing.
+        logger.error(
+            "Agent backend %s runs only with --dry-run and --only-posts; refusing to start.",
+            config.agent_backend,
+        )
+        return 2
     floor = config.min_balance_usd
     logger.info("Runner: %s (see nebula_forecaster/ownership.py).", config.runner)
 
@@ -345,6 +404,9 @@ async def _run(args: argparse.Namespace) -> int:
             f"Balance floor reached: spendable balance is under ${floor:.2f}. No forecasts until it rises.",
         )
         return 0
+
+    if config.agent_backend != "off":
+        return await _run_agent_dry(args, config)
 
     bot = NebulaForecaster(
         config=config,
@@ -601,6 +663,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=int,
         default=None,
         help="Limit number of questions in test_questions mode.",
+    )
+    parser.add_argument(
+        "--agent-backend",
+        choices=list(AGENT_BACKENDS),
+        default=None,
+        help=(
+            "Forecast with independent `claude -p` runs on a Claude subscription instead of the "
+            "model ensemble. Dry run on --only-posts only; it never posts "
+            "(default: env NEBULA_AGENT_BACKEND or off)."
+        ),
+    )
+    parser.add_argument(
+        "--agent-fallback",
+        choices=["run", "record"],
+        default="run",
+        help=(
+            "Agent backend, on a usage limit: run = the micro profile forecasts the questions "
+            "left (dry run, paid); record = only note that micro takes them (default: run)."
+        ),
     )
     parser.add_argument(
         "--check-balance",

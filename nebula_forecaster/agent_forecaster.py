@@ -1,0 +1,362 @@
+"""The bot's pipeline with `claude -p` runs as the forecasters. Dry run only: it never posts.
+
+What changes against `NebulaForecaster`, which it extends and does not edit:
+  - no research step: each run does its own research with web search and page fetch;
+  - 3 independent runs of the same model instead of 3 to 5 different models;
+  - the answer is read from its last lines by exact pattern first (costs nothing); only when
+    that fails the bot's usual parse path runs (parser model, then pattern, then rescue);
+  - binary: the median of the runs; multiple choice and numeric: the bot's usual mix;
+  - when Claude answers with a usage limit, the questions left go to the `micro` profile.
+Off by default: only `BotConfig.agent_backend = "claude-cli"` together with a dry run on
+given posts reaches this module (see `main.py`).
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import statistics
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import replace
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from forecasting_tools import (
+    BinaryQuestion,
+    DateQuestion,
+    MetaculusQuestion,
+    MultipleChoiceQuestion,
+    NumericDistribution,
+    NumericQuestion,
+    Percentile,
+    PredictedOptionList,
+    ReasonedPrediction,
+)
+
+from nebula_forecaster.agent_backend import ClaudeCliLlm
+from nebula_forecaster.aggregation import (
+    RawOption,
+    RawOptionList,
+    canonicalize_option_list,
+    clamp_percentiles_to_question,
+)
+from nebula_forecaster.bot import NebulaForecaster, QuestionSkipped
+from nebula_forecaster.config import BotConfig, ModelSlot
+from nebula_forecaster.prompts import (
+    build_binary_prompt,
+    build_date_prompt,
+    build_multiple_choice_prompt,
+    build_numeric_prompt,
+)
+
+PROFILE = "agent"
+FALLBACK_PROFILE = "agent-fallback-micro"
+NO_BRIEF = (
+    "No research brief was prepared. Before answering, make several tool calls in sequence: "
+    "search the web, open the resolution source page, search for consensus forecasts or leading "
+    "indicators, and look up a historical series for the base rate. Do not answer after only one search."
+)
+NUMERIC_PERCENTILES = (10, 20, 40, 60, 80, 90)
+_BINARY_LINE = re.compile(
+    r"^[\s*_`>#-]*Probability\s*:\s*[*_`]*\s*(\d{1,3}(?:\.\d+)?)\s*%[\s*_`.]*$", re.I
+)
+_NUMERIC_STRICT = re.compile(
+    r"^[\s*_`>-]*Percentile\s+(\d{1,2})\s*:\s*[*_`]*\s*"
+    r"([-+\u2212]?\d[\d,]*(?:\.\d+)?(?:[eE][-+]?\d+)?)[\s*_`]*$",
+    re.I,
+)
+
+
+def _tail_lines(text: str, count: int) -> list[str]:
+    return [line for line in text.strip().splitlines() if line.strip()][-count:]
+
+
+def strict_binary(text: str) -> float | None:
+    """The probability of the final `Probability: NN%` line, when it is among the last lines."""
+    for line in reversed(_tail_lines(text, 3)):
+        match = _BINARY_LINE.match(line)
+        if match:
+            value = float(match.group(1)) / 100.0
+            return value if 0.0 <= value <= 1.0 else None
+    return None
+
+
+def strict_options(text: str, options: list[str]) -> list[tuple[str, float]] | None:
+    """Every option with its share, from the last lines; None unless all are there and sum to 100%."""
+    lines = _tail_lines(text, len(options) + 3)
+    found: dict[str, float] = {}
+    for option in options:
+        pattern = re.compile(
+            rf"^[\s*_`>-]*{re.escape(option)}[\s*_`\"']*:\s*[*_`]*\s*(\d{{1,3}}(?:\.\d+)?)\s*%[\s*_`.]*$",
+            re.I,
+        )
+        hits = [m for line in lines if (m := pattern.match(line))]
+        if len(hits) != 1:
+            return None
+        found[option] = float(hits[0].group(1)) / 100.0
+    if not 0.97 <= sum(found.values()) <= 1.03:
+        return None
+    return [(option, found[option]) for option in options]
+
+
+def strict_percentiles(text: str) -> list[tuple[int, float]] | None:
+    """The six `Percentile N: value` lines at the end; None unless all six are there and rising."""
+    found: dict[int, float] = {}
+    for line in _tail_lines(text, len(NUMERIC_PERCENTILES) + 2):
+        match = _NUMERIC_STRICT.match(line)
+        if match:
+            number = match.group(2).replace("\u2212", "-").replace(",", "")
+            found[int(match.group(1))] = float(number)
+    if tuple(sorted(found)) != NUMERIC_PERCENTILES:
+        return None
+    values = [found[p] for p in NUMERIC_PERCENTILES]
+    if any(b <= a for a, b in zip(values, values[1:])):
+        return None
+    return [(p, found[p]) for p in NUMERIC_PERCENTILES]
+
+
+def agent_config(
+    base: BotConfig,
+    captures: Path | str,
+    runs: int = 3,
+    model: str = "sonnet",
+    effort: str = "high",
+    parallel_questions: int = 2,
+) -> BotConfig:
+    """`base` with `runs` independent `claude -p` members and no paid last-resort forecaster."""
+    slots = tuple(
+        ModelSlot(
+            name=f"agent_{i + 1}",
+            family="claude-cli",
+            model=f"claude-cli/{model}",
+            reasoning_effort=effort,
+            weight=1.0,
+            timeout=420,
+            max_tokens=8000,
+        )
+        for i in range(runs)
+    )
+    return replace(
+        base,
+        profile=PROFILE,  # type: ignore[arg-type]
+        ensemble=slots,
+        fallback_forecaster_models=(),
+        captures_path=str(captures),
+        max_concurrent_questions=parallel_questions,
+    )
+
+
+class AgentForecaster(NebulaForecaster):
+    def __init__(self, config: BotConfig, llm_factory=None, **kwargs: Any) -> None:
+        kwargs.setdefault("publish_reports_to_metaculus", False)
+        kwargs.setdefault("skip_previously_forecasted_questions", False)
+        if kwargs["publish_reports_to_metaculus"]:
+            raise ValueError("AgentForecaster is a shadow: it never publishes.")
+        super().__init__(config, **kwargs)
+        make = llm_factory or (
+            lambda slot: ClaudeCliLlm(
+                slot.name,
+                model=slot.model.split("/", 1)[-1],
+                effort=slot.reasoning_effort or "high",
+                timeout=slot.timeout,
+            )
+        )
+        self._slot_llms = {slot.name: make(slot) for slot in config.ensemble}  # type: ignore[assignment]
+        # How each run's answer was read: by exact pattern, by the bot's parse path, or not at all.
+        self.answers_read: dict[str, int] = {"pattern": 0, "parser": 0, "unreadable": 0}
+        self.question_seconds: dict[int, float] = {}
+
+    async def _run_individual_question(self, question: MetaculusQuestion) -> Any:
+        started = time.monotonic()
+        try:
+            return await super()._run_individual_question(question)
+        finally:
+            self.question_seconds[self._qid(question)] = round(time.monotonic() - started, 1)
+
+    async def run_research(self, question: MetaculusQuestion) -> str:
+        async with self._question_semaphore:
+            secs_left = self._seconds_until_close(question)
+            if secs_left is not None and secs_left < self.bot_config.min_seconds_before_close:
+                reason = f"only {secs_left:.0f}s left before the forecast stops counting (spot score or close)"
+                self._note_skip(question, reason)
+                raise QuestionSkipped(f"Skipping question {question.id_of_post}: {reason}.")
+            await self._assert_above_floor(question)
+            return NO_BRIEF
+
+    async def _usual_parse(self, parse: Callable[[], Any]) -> Any:
+        """The bot's own parse path on an answer the pattern did not read (asks no new run)."""
+        try:
+            parsed = await parse()
+        except Exception:
+            self.answers_read["unreadable"] += 1
+            raise
+        self.answers_read["parser"] += 1
+        return parsed
+
+    async def _run_forecast_on_binary(
+        self, question: BinaryQuestion, research: str
+    ) -> ReasonedPrediction[float]:
+        _, llm = self._active_forecaster_llm()
+        reasoning = await llm.invoke(build_binary_prompt(question, research))
+        value = strict_binary(reasoning)
+        if value is None:
+            return await self._usual_parse(
+                lambda: NebulaForecaster._run_forecast_on_binary(self, question, research)
+            )
+        self.answers_read["pattern"] += 1
+        value = max(self.bot_config.binary_clip_min, min(self.bot_config.binary_clip_max, value))
+        return ReasonedPrediction(prediction_value=value, reasoning=reasoning)
+
+    async def _run_forecast_on_multiple_choice(
+        self, question: MultipleChoiceQuestion, research: str
+    ) -> ReasonedPrediction[PredictedOptionList]:
+        _, llm = self._active_forecaster_llm()
+        reasoning = await llm.invoke(build_multiple_choice_prompt(question, research))
+        pairs = strict_options(reasoning, list(question.options))
+        if pairs is None:
+            return await self._usual_parse(
+                lambda: NebulaForecaster._run_forecast_on_multiple_choice(self, question, research)
+            )
+        self.answers_read["pattern"] += 1
+        raw = RawOptionList(
+            predicted_options=[RawOption(option_name=o, probability=p) for o, p in pairs]
+        )
+        parsed = canonicalize_option_list(
+            raw, question.options, prob_floor=self.bot_config.mc_prob_floor
+        )
+        return ReasonedPrediction(prediction_value=parsed, reasoning=reasoning)
+
+    async def _run_forecast_on_numeric(
+        self, question: NumericQuestion, research: str
+    ) -> ReasonedPrediction[NumericDistribution]:
+        _, llm = self._active_forecaster_llm()
+        lower_msg, upper_msg = self._bound_messages(question)
+        reasoning = await llm.invoke(build_numeric_prompt(question, research, lower_msg, upper_msg))
+        pairs = strict_percentiles(reasoning)
+        if pairs is None:
+            return await self._usual_parse(
+                lambda: NebulaForecaster._run_forecast_on_numeric(self, question, research)
+            )
+        self.answers_read["pattern"] += 1
+        percentiles = [Percentile(percentile=p / 100.0, value=v) for p, v in pairs]
+        percentiles = clamp_percentiles_to_question(percentiles, question)
+        dist = NumericDistribution.from_question(percentiles, question, standardize_cdf=True)
+        return ReasonedPrediction(prediction_value=dist, reasoning=reasoning)
+
+    async def _run_forecast_on_date(self, question: DateQuestion, research: str) -> Any:
+        _, llm = self._active_forecaster_llm()
+        lower_msg, upper_msg = self._bound_messages(question)
+        await llm.invoke(build_date_prompt(question, research, lower_msg, upper_msg))
+        return await self._usual_parse(
+            lambda: NebulaForecaster._run_forecast_on_date(self, question, research)
+        )
+
+    async def _aggregate_core(self, predictions: list, question: MetaculusQuestion) -> Any:
+        if isinstance(question, BinaryQuestion):
+            middle = statistics.median(float(p) for p in predictions)
+            return max(
+                self.bot_config.binary_clip_min, min(self.bot_config.binary_clip_max, middle)
+            )
+        return await super()._aggregate_core(predictions, question)
+
+
+# ---------------------------------------------------------------- run with the micro fallback
+
+
+def read_rows(path: Path | str) -> list[dict]:
+    rows: list[dict] = []
+    try:
+        with open(path, encoding="utf-8") as handle:
+            for line in handle:
+                try:
+                    rows.append(json.loads(line))
+                except ValueError:
+                    continue
+    except OSError:
+        pass
+    return rows
+
+
+def done_question_ids(rows: list[dict]) -> set[int]:
+    """Questions that have an agent row: a forecast, or a recorded hand-over to `micro`."""
+    return {
+        int(r["question_id"])
+        for r in rows
+        if r.get("question_id") is not None and str(r.get("profile", "")).startswith(PROFILE)
+    }
+
+
+def fallback_row(question: Any, reason: str) -> dict:
+    return {
+        "timestamp_utc": datetime.now(UTC).isoformat(),
+        "post_id": question.id_of_post,
+        "question_id": question.id_of_question,
+        "question_type": type(question).__name__,
+        "profile": PROFILE,
+        "published": False,
+        "fallback": "micro",
+        "not_posted_reason": reason,
+        "succeeded_members": [],
+        "aggregate": None,
+        "cost_usd": 0.0,
+    }
+
+
+async def forecast_with_fallback(
+    questions: Sequence[Any],
+    bot: Any,
+    fallback_bot_factory: Callable[[], Any],
+    mode: str,
+    captures: Path | str,
+    backend: Any = ClaudeCliLlm,
+) -> dict:
+    """Forecast with the agent bot and hand the rest to `micro` on a usage limit.
+
+    `mode` "run": the `micro` bot of `fallback_bot_factory` forecasts what the agent could not
+    (paid, a few cents). "record": only a row with "fallback": "micro" is written, for a
+    shadow whose `micro` forecast exists elsewhere. A question stopped by one of our own
+    guards gets no row and is left for the next run. Returns the summary.
+    """
+    before = len(read_rows(captures))
+    started = time.monotonic()
+    reports = await bot.forecast_questions(questions, return_exceptions=True) if questions else []
+    wall = time.monotonic() - started
+    agent_rows = read_rows(captures)[before:]
+    got = done_question_ids(agent_rows)
+    missing = [q for q in questions if int(q.id_of_question) not in got]
+    reason = backend.limit_reason
+    fallbacks = 0
+    retry_later = 0
+    if missing and reason:
+        if not backend.real_limit:
+            retry_later = len(missing)
+        elif mode == "run":
+            micro = fallback_bot_factory()
+            await micro.forecast_questions(missing, return_exceptions=True)
+            fallbacks = len(done_question_ids(read_rows(captures)[before:]) - got)
+        else:
+            with open(captures, "a", encoding="utf-8") as handle:
+                for question in missing:
+                    handle.write(json.dumps(fallback_row(question, reason)) + "\n")
+            fallbacks = len(missing)
+    new_rows = read_rows(captures)[before:]
+    seconds = [float(s) for s in getattr(bot, "question_seconds", {}).values()]
+    return {
+        "questions": len(questions),
+        "forecast": len(got),
+        "fallback": fallbacks,
+        "retry_later": retry_later,
+        "failed": len(missing) - fallbacks - retry_later,
+        "types": sorted({str(r.get("question_type")) for r in agent_rows}),
+        "answers_read": dict(getattr(bot, "answers_read", {})),
+        "runs_failed": sum(int(r.get("error_count") or 0) for r in agent_rows),
+        "seconds_per_question_mean": round(sum(seconds) / len(seconds), 1) if seconds else None,
+        "seconds_per_question_max": max(seconds) if seconds else None,
+        "wall_seconds": round(wall, 1),
+        "openrouter_usd": round(sum(float(r.get("cost_usd") or 0.0) for r in new_rows), 4),
+        "limit": reason,
+        "real_limit": bool(backend.real_limit),
+        "errors": [str(r)[:200] for r in reports if isinstance(r, BaseException)][:5],
+    }

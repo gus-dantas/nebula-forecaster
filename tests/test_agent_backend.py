@@ -9,7 +9,12 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from forecasting_tools import BinaryQuestion, MultipleChoiceQuestion, NumericQuestion
+from forecasting_tools import (
+    BinaryQuestion,
+    DateQuestion,
+    MultipleChoiceQuestion,
+    NumericQuestion,
+)
 
 import main
 from nebula_forecaster import agent_backend as ab
@@ -93,6 +98,29 @@ def binary_question(post: int = 99901) -> BinaryQuestion:
         id_of_question=post,
         close_time=datetime.now(UTC) + timedelta(hours=2),
     )
+
+
+def date_question(post: int = 99904) -> DateQuestion:
+    return DateQuestion(
+        question_text="When will X ship?",
+        background_info="",
+        resolution_criteria="Official announcement date.",
+        fine_print="",
+        lower_bound=datetime(2026, 12, 1, tzinfo=UTC),
+        upper_bound=datetime(2027, 12, 31, tzinfo=UTC),
+        open_lower_bound=False,
+        open_upper_bound=True,
+        page_url=f"https://www.metaculus.com/questions/{post}/",
+        id_of_post=post,
+        id_of_question=post,
+        close_time=datetime.now(UTC) + timedelta(hours=2),
+    )
+
+
+def ticking_clock():
+    """A clock for the prompt text that shows a new minute at every look."""
+    looks = iter(range(10_000))
+    return lambda: f"2026-12-20 07:{next(looks) % 60:02d} UTC"
 
 
 # ---------------------------------------------------------------- the setting: off by default
@@ -453,11 +481,39 @@ async def test_loose_answer_goes_to_the_bots_parse_path_without_a_second_run(tmp
         llm_factory=lambda slot: ab.ClaudeCliLlm(slot.name, usage_log=tmp_path / "u.jsonl", runner=run),
     )
     parser_down = AsyncMock(side_effect=RuntimeError("parser down"))
-    with patch("nebula_forecaster.bot.structure_output", parser_down):
+    with (
+        patch("nebula_forecaster.bot.structure_output", parser_down),
+        patch("nebula_forecaster.prompts._today_utc", ticking_clock()),
+    ):
         report = await bot.forecast_question(binary_question())
     assert report.prediction == pytest.approx(0.44)
-    assert len(calls) == 1  # the second ask was answered from memory
+    assert len(calls) == 1  # the second ask got the same answer back, with no new run
     assert bot.answers_read == {"pattern": 0, "parser": 1, "unreadable": 0}
+
+
+@pytest.mark.asyncio
+async def test_a_date_question_makes_one_run_per_slot(tmp_path) -> None:
+    """Found on 20 Dec: the prompt holds the minute, so the re-read asked for 3 more runs."""
+    answer = "Reasoning.\n" + "\n".join(
+        f"Percentile {p}: 2027-{m:02d}-01" for p, m in zip((10, 20, 40, 60, 80, 90), range(2, 8))
+    )
+    run, calls = fake_runner([stream(answer)])
+    config = agent_config(build_config("micro", min_balance_usd=0.0), tmp_path / "captures.jsonl")
+    bot = AgentForecaster(
+        config,
+        llm_factory=lambda slot: ab.ClaudeCliLlm(slot.name, usage_log=tmp_path / "u.jsonl", runner=run),
+    )
+    parser_down = AsyncMock(side_effect=RuntimeError("parser down"))  # the pattern reads it
+    with (
+        patch("nebula_forecaster.bot.structure_output", parser_down),
+        patch("nebula_forecaster.prompts._today_utc", ticking_clock()),
+    ):
+        report = await bot.forecast_question(date_question())
+    assert len(calls) == 3
+    assert bot.answers_read == {"pattern": 0, "parser": 3, "unreadable": 0}
+    assert len(report.prediction.declared_percentiles) >= 6
+    saved = json.loads((tmp_path / "captures.jsonl").read_text().strip())
+    assert saved["question_type"] == "DateQuestion" and saved["published"] is False
 
 
 @pytest.mark.asyncio

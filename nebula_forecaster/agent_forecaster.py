@@ -13,6 +13,7 @@ given posts reaches this module (see `main.py`).
 
 from __future__ import annotations
 
+import contextvars
 import json
 import re
 import statistics
@@ -53,6 +54,22 @@ from nebula_forecaster.prompts import (
 
 PROFILE = "agent"
 FALLBACK_PROFILE = "agent-fallback-micro"
+# Set while the bot's own parse path reads an answer that a run already gave.
+_KEPT_ANSWER: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "agent_kept_answer", default=None
+)
+
+
+class _KeptAnswer:
+    """Stands where a model is expected and gives back the answer a run already gave."""
+
+    def __init__(self, text: str) -> None:
+        self._text = text
+
+    async def invoke(self, prompt: str) -> str:
+        return self._text
+
+
 NO_BRIEF = (
     "No research brief was prepared. Before answering, make several tool calls in sequence: "
     "search the web, open the resolution source page, search for consensus forecasts or leading "
@@ -185,13 +202,26 @@ class AgentForecaster(NebulaForecaster):
             await self._assert_above_floor(question)
             return NO_BRIEF
 
-    async def _usual_parse(self, parse: Callable[[], Any]) -> Any:
-        """The bot's own parse path on an answer the pattern did not read (asks no new run)."""
+    def _active_forecaster_llm(self) -> tuple[str, Any]:
+        name, llm = super()._active_forecaster_llm()
+        kept = _KEPT_ANSWER.get()
+        return (name, _KeptAnswer(kept)) if kept is not None else (name, llm)
+
+    async def _usual_parse(self, reasoning: str, parse: Callable[[], Any]) -> Any:
+        """The bot's own parse path on an answer the pattern did not read.
+
+        The bot's path asks its model again; here it gets `reasoning` back instead, so no
+        second run is made. (The prompt holds the time to the minute, so matching the
+        prompt text is not enough: a run takes about a minute.)
+        """
+        token = _KEPT_ANSWER.set(reasoning)
         try:
             parsed = await parse()
         except Exception:
             self.answers_read["unreadable"] += 1
             raise
+        finally:
+            _KEPT_ANSWER.reset(token)
         self.answers_read["parser"] += 1
         return parsed
 
@@ -203,7 +233,7 @@ class AgentForecaster(NebulaForecaster):
         value = strict_binary(reasoning)
         if value is None:
             return await self._usual_parse(
-                lambda: NebulaForecaster._run_forecast_on_binary(self, question, research)
+                reasoning, lambda: NebulaForecaster._run_forecast_on_binary(self, question, research)
             )
         self.answers_read["pattern"] += 1
         value = max(self.bot_config.binary_clip_min, min(self.bot_config.binary_clip_max, value))
@@ -217,7 +247,8 @@ class AgentForecaster(NebulaForecaster):
         pairs = strict_options(reasoning, list(question.options))
         if pairs is None:
             return await self._usual_parse(
-                lambda: NebulaForecaster._run_forecast_on_multiple_choice(self, question, research)
+                reasoning,
+                lambda: NebulaForecaster._run_forecast_on_multiple_choice(self, question, research),
             )
         self.answers_read["pattern"] += 1
         raw = RawOptionList(
@@ -237,7 +268,7 @@ class AgentForecaster(NebulaForecaster):
         pairs = strict_percentiles(reasoning)
         if pairs is None:
             return await self._usual_parse(
-                lambda: NebulaForecaster._run_forecast_on_numeric(self, question, research)
+                reasoning, lambda: NebulaForecaster._run_forecast_on_numeric(self, question, research)
             )
         self.answers_read["pattern"] += 1
         percentiles = [Percentile(percentile=p / 100.0, value=v) for p, v in pairs]
@@ -248,9 +279,10 @@ class AgentForecaster(NebulaForecaster):
     async def _run_forecast_on_date(self, question: DateQuestion, research: str) -> Any:
         _, llm = self._active_forecaster_llm()
         lower_msg, upper_msg = self._bound_messages(question)
-        await llm.invoke(build_date_prompt(question, research, lower_msg, upper_msg))
+        # Dates have no exact pattern here: the bot's own date parse reads the one answer.
+        reasoning = await llm.invoke(build_date_prompt(question, research, lower_msg, upper_msg))
         return await self._usual_parse(
-            lambda: NebulaForecaster._run_forecast_on_date(self, question, research)
+            reasoning, lambda: NebulaForecaster._run_forecast_on_date(self, question, research)
         )
 
     async def _aggregate_core(self, predictions: list, question: MetaculusQuestion) -> Any:
@@ -342,6 +374,8 @@ async def forecast_with_fallback(
                     handle.write(json.dumps(fallback_row(question, reason)) + "\n")
             fallbacks = len(missing)
     new_rows = read_rows(captures)[before:]
+    # `question_seconds` counts from the start of the batch, so it holds the wait in line
+    # for a free run; the pace of the batch is the wall time over the questions done.
     seconds = [float(s) for s in getattr(bot, "question_seconds", {}).values()]
     return {
         "questions": len(questions),
@@ -355,6 +389,7 @@ async def forecast_with_fallback(
         "seconds_per_question_mean": round(sum(seconds) / len(seconds), 1) if seconds else None,
         "seconds_per_question_max": max(seconds) if seconds else None,
         "wall_seconds": round(wall, 1),
+        "seconds_per_question_wall": round(wall / len(got), 1) if got else None,
         "openrouter_usd": round(sum(float(r.get("cost_usd") or 0.0) for r in new_rows), 4),
         "limit": reason,
         "real_limit": bool(backend.real_limit),

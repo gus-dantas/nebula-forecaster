@@ -269,7 +269,7 @@ def summarize_usage(rows: list[dict], since: str = "") -> dict:
 class ClaudeCliLlm:
     """Stands where the bot expects a model: `await llm.invoke(prompt)` gives the answer text.
 
-    The answer to a prompt is kept, so the bot's own parse path can ask again for free.
+    The answer to a prompt is kept: the same prompt text asked again costs no new run.
     """
 
     limit_reason: str | None = None  # set when a run of this process met a guard or a real limit

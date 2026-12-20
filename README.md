@@ -4,7 +4,7 @@ Open-source, fully autonomous AI forecasting bot built for the [Metaculus Future
 
 ## Architecture Highlights
 
-- **Decorrelated 5-member, 4-lab ensemble (default `standard` profile):** `gpt-6.2-sol` at high reasoning effort (weight 1.3), `gpt-6.1-terra`, `claude-sonnet-5.5`, `gemini-4-hydrogen` and `x-ai/grok-4.3`, all via OpenRouter. Measured cost about US$0.16 per question. Other profiles: `eco` (3 members, about US$0.09), `balanced` and `frontier`.
+- **Decorrelated 5-member, 4-lab ensemble (default `standard` profile):** `gpt-6.2-sol` at high reasoning effort (weight 1.3), `gpt-6.1-terra`, `claude-sonnet-5.5`, `gemini-4-hydrogen` and `x-ai/grok-4.3`, all via OpenRouter. Measured cost about US$0.16 per question. Other profiles: `eco` (3 members, about US$0.09), `balanced`, `frontier` and `micro` (3 cheap members, one search route, about US$0.02; measured on few questions). `tournaments.toml` says which tournaments the bot plays and may give one tournament its own profile and a cap on the number of questions.
 - **Coverage first:** one surviving member is enough to post (`required_successful_predictions=0`). If every member fails, cheap fallback forecasters (`claude-haiku-5.5`, then `deepseek-v4-pro`) answer instead of skipping. A research failure never blocks the forecast.
 - **Fault-isolated, two-route research:**
   - Route 1: native web-search synthesis (`:online` via OpenRouter)

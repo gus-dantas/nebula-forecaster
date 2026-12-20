@@ -8,6 +8,7 @@ import fcntl
 import logging
 import os
 import sys
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -105,6 +106,55 @@ def apply_tournament_switch(
     return playing, paused
 
 
+def count_forecast_questions(tournament: int | str, get=httpx.get, pause: float = 2.0) -> int | None:
+    """Questions of this tournament the bot account has already forecast, open or not.
+
+    Read from Metaculus, so both runners count the same thing without sharing a file. None
+    when it cannot be read: a cap that cannot be checked must not spend.
+    """
+    token = os.getenv("METACULUS_TOKEN", "").strip()
+    if not token:
+        return None
+    headers = {"Authorization": f"Token {token}"}
+    try:
+        me = get("https://www.metaculus.com/api/users/me/", headers=headers, timeout=20.0)
+        if me.status_code != 200:
+            return None
+        user_id = me.json().get("id")
+        if not isinstance(user_id, int):
+            return None
+        mine = 0
+        for offset in range(0, 1000, 100):
+            resp = get(
+                "https://www.metaculus.com/api/posts/",
+                params={
+                    "tournaments": str(tournament),
+                    "forecaster_id": user_id,
+                    "with_cp": "true",
+                    "limit": 100,
+                    "offset": offset,
+                },
+                headers=headers,
+                timeout=40.0,
+            )
+            if resp.status_code != 200:
+                return None
+            data = resp.json()
+            posts = data.get("results") or []
+            for post in posts:
+                single = post.get("question")
+                group = (post.get("group_of_questions") or {}).get("questions") or []
+                for question in [single] if single else group:
+                    if ((question or {}).get("my_forecasts") or {}).get("latest"):
+                        mine += 1
+            if not data.get("next") or not posts:
+                return mine
+            time.sleep(pause)
+    except Exception as exc:
+        logger.debug("Counting forecast questions of %s failed: %s", tournament, exc)
+    return None
+
+
 def _annotate(level: str, message: str) -> None:
     """Show a line on the GitHub Actions run page (no effect anywhere else)."""
     if os.getenv("GITHUB_ACTIONS") == "true":
@@ -169,7 +219,10 @@ async def _forecast_tournament(
     client: MetaculusClient,
     tid: int | str,
     config,
+    limit: int | None = None,
 ) -> list:
+    """Forecast the tournament's due questions. `limit` (a rule's cap, minus what the bot
+    account already forecast there) is the most new questions this run may take."""
     if _is_market_pulse(tid):
         open_qs = client.get_all_open_questions_from_tournament(tid)
         due = _filter_market_pulse_due(
@@ -177,6 +230,8 @@ async def _forecast_tournament(
             min_seconds=config.min_seconds_before_close,
             max_seconds=config.market_pulse_max_seconds_before_close,
         )
+        if limit is not None:
+            due = [q for q in due if not getattr(q, "already_forecasted", False)][:limit]
         if not due:
             logger.info(
                 "Market Pulse %s: %d open question(s), 0 within %dh spot-score window.",
@@ -187,6 +242,10 @@ async def _forecast_tournament(
             return []
         logger.info("Market Pulse %s: forecasting %d question(s) inside close window.", tid, len(due))
         return await bot.forecast_questions(due, return_exceptions=True)
+    if limit is not None:
+        open_qs = client.get_all_open_questions_from_tournament(tid)
+        fresh = [q for q in open_qs if not getattr(q, "already_forecasted", False)][:limit]
+        return await bot.forecast_questions(fresh, return_exceptions=True)
     return await bot.forecast_on_tournament(tid, return_exceptions=True)
 
 
@@ -294,6 +353,25 @@ async def _run(args: argparse.Namespace) -> int:
     )
     bot.claims_only = bool(args.claims_only)
     client = MetaculusClient()
+    # One bot per budget profile. Only a rule of tournaments.toml asks for a second one.
+    bots: dict[str, NebulaForecaster] = {config.profile: bot}
+    configs = {config.profile: config}
+
+    def bot_for(profile: str) -> tuple[NebulaForecaster, object]:
+        if profile not in bots:
+            configs[profile] = build_config(
+                profile=profile,  # type: ignore[arg-type]
+                max_run_cost_usd=args.max_cost_usd,
+                min_balance_usd=args.min_balance_usd,
+                runner=args.runner,
+            )
+            bots[profile] = NebulaForecaster(
+                config=configs[profile],
+                publish_reports_to_metaculus=not (args.dry_run or args.claims_only),
+                skip_previously_forecasted_questions=True,
+            )
+            bots[profile].claims_only = bool(args.claims_only)
+        return bots[profile], configs[profile]
 
     reports = []
     with MonetaryCostManager(config.max_run_cost_usd) as cost_manager:
@@ -302,7 +380,8 @@ async def _run(args: argparse.Namespace) -> int:
             bot.skip_previously_forecasted_questions = bool(args.claims_only)
             reports = await bot.forecast_questions(questions, return_exceptions=True)
         elif args.mode == "tournament":
-            tournaments, paused = apply_tournament_switch(_discover_active_tournaments(client))
+            switch = load_switch()
+            tournaments, paused = apply_tournament_switch(_discover_active_tournaments(client), switch)
             for tid, why in paused:
                 logger.info("Tournament %s is switched off in tournaments.toml (%s); not forecasting it.", tid, why)
             if paused:
@@ -311,8 +390,38 @@ async def _run(args: argparse.Namespace) -> int:
                     "Switched off in tournaments.toml: " + ", ".join(str(tid) for tid, _ in paused),
                 )
             for tid in tournaments:
-                logger.info("Checking tournament %s...", tid)
-                batch = await _forecast_tournament(bot, client, tid, config)
+                rule = switch.rule_for(tid)
+                profile = (rule.profile if rule else "") or config.profile
+                cap = rule.max_questions if rule else 0
+                room: int | None = None
+                if cap:
+                    taken = await asyncio.to_thread(count_forecast_questions, tid)
+                    if taken is None:
+                        logger.warning(
+                            "Tournament %s has a cap of %d question(s) and the count could not be read; "
+                            "not forecasting it in this run.",
+                            tid,
+                            cap,
+                        )
+                        continue
+                    room = cap - taken
+                    if room <= 0:
+                        logger.warning(
+                            "Tournament %s: cap of %d question(s) in tournaments.toml reached (%d forecast); stopped.",
+                            tid,
+                            cap,
+                            taken,
+                        )
+                        _annotate("warning", f"Cap reached in {tid}: {taken} of {cap} question(s). Stopped there.")
+                        continue
+                logger.info(
+                    "Checking tournament %s (profile %s%s)...",
+                    tid,
+                    profile,
+                    f", room for {room} more question(s)" if room is not None else "",
+                )
+                t_bot, t_config = bot_for(profile)
+                batch = await _forecast_tournament(t_bot, client, tid, t_config, limit=room)
                 reports.extend(batch)
                 if batch:
                     mid_bal = await check_openrouter_balance()
@@ -390,6 +499,10 @@ async def _run(args: argparse.Namespace) -> int:
     # decides success, so the library summary only logs.
     skip_ids = {id(r) for r in skips}
     bot.log_report_summary([r for r in reports if id(r) not in skip_ids], raise_errors=False)
+    for other in bots.values():
+        if other is not bot:
+            bot.skipped.extend(other.skipped)
+            bot.claimed.extend(other.claimed)
     for post_id, reason in bot.skipped:
         logger.info("Skipped post %s: %s", post_id, reason)
     if args.claims_only:
@@ -438,7 +551,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--profile",
-        choices=["standard", "balanced", "eco", "frontier"],
+        choices=["standard", "balanced", "eco", "frontier", "micro"],
         default=os.getenv("NEBULA_PROFILE", DEFAULT_PROFILE),
         help=f"Model ensemble budget profile (default: {DEFAULT_PROFILE}).",
     )

@@ -8,7 +8,7 @@ from typing import Literal
 
 import httpx
 
-BudgetProfile = Literal["standard", "balanced", "eco", "frontier"]
+BudgetProfile = Literal["standard", "balanced", "eco", "frontier", "micro"]
 
 DEFAULT_PROFILE: BudgetProfile = "standard"
 
@@ -40,6 +40,10 @@ class BotConfig:
     researcher_fallback_model: str = "openrouter/openai/gpt-6.2-sol:online"
     # Independent second search route (different search backend from the :online plugin).
     second_researcher_model: str | None = "openrouter/perplexity/sonar"
+    # Request settings of the primary and fallback researcher. Perplexity Sonar does not
+    # accept the `reasoning` parameter, so a profile that searches with it sets None.
+    researcher_reasoning_effort: str | None = "low"
+    researcher_max_tokens: int = 4000
     parser_model: str = "openrouter/openai/gpt-6-luna-pro"
     # Cheap model that re-writes a member's answer into the exact final format when
     # both the structured parser and the regex fallback fail.
@@ -200,6 +204,54 @@ PROFILES: dict[BudgetProfile, tuple[ModelSlot, ...]] = {
             max_tokens=16000,
         ),
     ),
+    # Cheap profile: target <= $0.05/question with live web research kept. Used only where a
+    # rule of tournaments.toml names it (a measurement round); the default stays `standard`.
+    # Three cheap members from three labs; one search route (see PROFILE_OVERRIDES).
+    # Weights are untested guesses. List prices checked on OpenRouter on 18 Dec 2026
+    # (USD per 1M tokens in/out): gemini-3.8-flash 0.825/4.125, glm-5.3 0.0697/1.40,
+    # deepseek-v4-flash 0.09/0.18.
+    "micro": (
+        ModelSlot(
+            name="google_flash",
+            family="google",
+            model="openrouter/google/gemini-3.8-flash",
+            # Hidden reasoning is billed at the output price: keep it low and capped.
+            reasoning_effort="low",
+            weight=1.2,
+            max_tokens=5000,
+        ),
+        ModelSlot(
+            name="zai_glm",
+            family="zai",
+            model="openrouter/z-ai/glm-5.3",
+            reasoning_effort="medium",
+            weight=1.0,
+            max_tokens=6000,
+        ),
+        ModelSlot(
+            name="deepseek_flash",
+            family="deepseek",
+            model="openrouter/deepseek/deepseek-v4-flash",
+            reasoning_effort="medium",
+            weight=0.8,
+            max_tokens=6000,
+        ),
+    ),
+}
+
+# Per-profile changes to the research route. A profile not listed here keeps the
+# BotConfig defaults (two search routes). NEBULA_* environment variables still win.
+PROFILE_OVERRIDES: dict[str, dict[str, object]] = {
+    "micro": {
+        # One search route instead of two: Perplexity Sonar (its own search index,
+        # $1/$1 per 1M tokens + $0.005 per request) replaces gemini-4-hydrogen:online.
+        "researcher_model": "openrouter/perplexity/sonar",
+        "researcher_reasoning_effort": None,
+        "researcher_max_tokens": 3000,
+        # Only called when the primary researcher returns nothing.
+        "researcher_fallback_model": "openrouter/openai/gpt-6-luna:online",
+        "second_researcher_model": None,
+    },
 }
 
 
@@ -223,17 +275,20 @@ def build_config(
         else float(os.getenv("MAX_RUN_COST_USD", "12.0"))
     )
 
+    overrides = dict(PROFILE_OVERRIDES.get(profile, {}))
+    default_researcher = str(
+        overrides.pop("researcher_model", "openrouter/google/gemini-4-hydrogen:online")
+    )
+    default_fallback = str(
+        overrides.pop("researcher_fallback_model", "openrouter/openai/gpt-6.2-sol:online")
+    )
+
     return BotConfig(
         profile=profile,
         ensemble=PROFILES[profile],
-        researcher_model=os.getenv(
-            "NEBULA_RESEARCHER_MODEL",
-            "openrouter/google/gemini-4-hydrogen:online",
-        ),
-        researcher_fallback_model=os.getenv(
-            "NEBULA_RESEARCHER_FALLBACK_MODEL",
-            "openrouter/openai/gpt-6.2-sol:online",
-        ),
+        researcher_model=os.getenv("NEBULA_RESEARCHER_MODEL", default_researcher),
+        researcher_fallback_model=os.getenv("NEBULA_RESEARCHER_FALLBACK_MODEL", default_fallback),
+        **overrides,  # type: ignore[arg-type]
         parser_model=os.getenv(
             "NEBULA_PARSER_MODEL",
             "openrouter/openai/gpt-6-luna-pro",

@@ -5,7 +5,14 @@
 # Rules are checked from top to bottom and the first match wins. `match` is a tournament
 # slug or id (lower case; `*` stands for any text). mode = "on" forecasts, mode = "off"
 # never lists the tournament, so it costs nothing.
-# This is a money control. It changes no model, prompt or aggregation.
+# Two optional keys belong to one rule alone:
+#   profile = "micro"     the budget profile used for that tournament (default: the profile
+#                         the run was started with, `standard` on both runners);
+#   max_questions = 74    the spending cap written as a count: the most questions the bot
+#                         account may forecast there. The count is read from Metaculus, so
+#                         both runners see the same number; if it cannot be read, the
+#                         tournament is skipped in that run.
+# A rule without them changes no model, prompt or aggregation.
 # A mistake in this file turns every tournament off (the safe side) and the run says why.
 #
 # The numbers behind each line were measured on the public leaderboards on 20 Dec 2026.
@@ -23,14 +30,16 @@ why = "Fall 2026: no prize in reach, kept as a measurement. About 29 questions s
 [[rule]]
 match = "market-pulse-26q4"
 mode = "on"
-why = "Market Pulse 26Q4: no prize in reach, kept as a measurement. 7 sub-questions left, under US$1; the first scored reading of the bot on market questions"
+why = "Market Pulse 26Q4: no prize in reach, kept as a measurement. 8 sub-questions open on 20 Dec, about US$1; the first scored reading of the bot on market questions"
 
 [[rule]]
 match = "market-pulse-*"
 mode = "off"
-why = "New Market Pulse quarter: off on the standard profile until the entry rule is met (MiniBench score above +10 per question, or the cheap profile approved)"
+why = "New Market Pulse quarter: off until its spending cap is settled. To enter on the cheap profile: mode = on, profile = micro, max_questions = the cap in US$ divided by 0.019. On the standard profile only with a MiniBench score above +10 per question"
 
 [[rule]]
 match = "minibench*"
-mode = "off"
-why = "MiniBench: refused as a prize ticket on the standard profile (3.6% of outside bots paid in the last round); new rounds are a measurement on the cheap profile only"
+mode = "on"
+profile = "micro"
+max_questions = 74
+why = "MiniBench: refused as a prize ticket (3.6% of outside bots paid in the last round). A round is a measurement of the cheap profile only: about 60 questions at US$0.02, capped at 74 questions = US$1.50 a round"

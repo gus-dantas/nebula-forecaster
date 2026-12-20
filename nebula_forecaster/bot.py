@@ -193,16 +193,17 @@ class NebulaForecaster(ForecastBot):
         }
         self._researcher_llm = _make_general_llm(
             model=config.researcher_model,
-            reasoning_effort="low",
+            reasoning_effort=config.researcher_reasoning_effort,
             timeout=150,
-            max_tokens=4000,
+            max_tokens=config.researcher_max_tokens,
             allowed_tries=2,
         )
+        # The fallback is an :online chat model in every profile, so it keeps "low".
         self._researcher_fallback_llm = _make_general_llm(
             model=config.researcher_fallback_model,
             reasoning_effort="low",
             timeout=150,
-            max_tokens=4000,
+            max_tokens=config.researcher_max_tokens,
             allowed_tries=1,
         )
         self._second_researcher_llm: GeneralLlm | None = (

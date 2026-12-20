@@ -722,3 +722,89 @@ def test_no_request_to_a_source_site_names_the_owner() -> None:
     assert "github" not in research.SOURCE_USER_AGENT.lower()
     source = Path(research.__file__).read_text(encoding="utf-8").lower()
     assert "gus-dantas" not in source and "github.com/" not in source
+
+
+def test_a_rule_can_name_a_cheaper_profile_and_a_cap_for_one_tournament() -> None:
+    """`profile` and `max_questions` belong to one rule; the other tournaments keep the run's profile."""
+    from typing import get_args
+
+    from nebula_forecaster.config import BudgetProfile
+    from nebula_forecaster.tournament_switch import PROFILES
+
+    assert set(PROFILES) == set(get_args(BudgetProfile))
+    text = (
+        'default = "off"\n'
+        '[[rule]]\nmatch = "minibench*"\nmode = "on"\nprofile = "micro"\nmax_questions = 74\nwhy = "measurement"\n'
+        '[[rule]]\nmatch = "33121"\nmode = "on"\nwhy = "season"\n'
+    )
+    switch = _switch(text)
+    assert switch.problem == ""
+    rule = switch.rule_for("minibench")
+    assert rule is not None and (rule.profile, rule.max_questions) == ("micro", 74)
+    season = switch.rule_for("fall-futureeval-2026")
+    assert season is not None and (season.profile, season.max_questions) == ("", 0)
+    assert switch.rule_for("unknown-cup") is None
+
+    # A profile that does not exist, or a cap that is not a whole number, must never spend.
+    for bad in ('profile = "turbo"', "max_questions = -1", 'max_questions = "many"', "max_questions = true"):
+        broken = _switch(f'[[rule]]\nmatch = "minibench"\nmode = "on"\n{bad}\n')
+        assert broken.problem and not broken.is_on("minibench") and not broken.is_on(33121)
+
+
+def test_the_cap_counts_what_the_bot_account_forecast_and_fails_closed(monkeypatch) -> None:
+    """The count comes from Metaculus (both runners see the same); unreadable means no spending."""
+    monkeypatch.setenv("METACULUS_TOKEN", "test-token")
+
+    def forecast(yes: bool) -> dict:
+        return {"my_forecasts": {"latest": {"start_time": 1} if yes else None}}
+
+    pages = {
+        0: {"results": [{"question": forecast(True)}, {"question": forecast(False)}], "next": "more"},
+        100: {
+            "results": [{"group_of_questions": {"questions": [forecast(True), forecast(True), forecast(False)]}}],
+            "next": None,
+        },
+    }
+    calls: list = []
+
+    def fake_get(url, **kwargs):
+        calls.append((url, kwargs.get("params")))
+        if url.endswith("/users/me/"):
+            return SimpleNamespace(status_code=200, json=lambda: {"id": 7})
+        return SimpleNamespace(status_code=200, json=lambda: pages[kwargs["params"]["offset"]])
+
+    assert main.count_forecast_questions("minibench", get=fake_get, pause=0) == 3
+    assert calls[1][1]["forecaster_id"] == 7 and calls[1][1]["tournaments"] == "minibench"
+
+    def limited(url, **kwargs):
+        return SimpleNamespace(status_code=429, json=lambda: {})
+
+    assert main.count_forecast_questions("minibench", get=limited, pause=0) is None
+    monkeypatch.delenv("METACULUS_TOKEN")
+    assert main.count_forecast_questions("minibench", get=fake_get, pause=0) is None
+
+
+def test_a_capped_tournament_takes_only_new_questions_up_to_the_room_left() -> None:
+    def question(post_id: int, done: bool):
+        q = _question(post_id=post_id, window_min=8 * 60)
+        q.already_forecasted = done
+        return q
+
+    listed = [question(1, True), question(2, False), question(3, False), question(4, False)]
+    client = SimpleNamespace(get_all_open_questions_from_tournament=lambda tid: list(listed))
+    sent: list = []
+
+    class FakeBot:
+        async def forecast_questions(self, questions, return_exceptions=True):
+            sent.extend(q.id_of_post for q in questions)
+            return ["report"] * len(questions)
+
+        async def forecast_on_tournament(self, tid, return_exceptions=True):
+            raise AssertionError("a capped tournament must not take the uncapped path")
+
+    config = SimpleNamespace(min_seconds_before_close=90, market_pulse_max_seconds_before_close=43200)
+    asyncio.run(main._forecast_tournament(FakeBot(), client, "minibench", config, limit=2))
+    assert sent == [2, 3]
+    sent.clear()
+    asyncio.run(main._forecast_tournament(FakeBot(), client, "market-pulse-27q1", config, limit=1))
+    assert sent == [2]

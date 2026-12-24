@@ -1,4 +1,4 @@
-"""Offline tests of the `claude -p` backend: off by default, dry run only, subscription guards."""
+"""Offline tests of the `claude -p` backend: off by default, dry runs, subscription guards."""
 
 from __future__ import annotations
 
@@ -257,7 +257,7 @@ def test_command_gives_the_tool_web_access_only() -> None:
         "--safe-mode",
         "--strict-mcp-config",
         "--no-session-persistence",
-        "--max-budget-usd 0.60",
+        "--max-budget-usd 2.50",
     ):
         assert flag in joined
     assert command[command.index("--tools") + 1] == "WebSearch,WebFetch"
@@ -272,7 +272,7 @@ def test_no_key_reaches_the_tool_by_environment_or_prompt(monkeypatch) -> None:
         monkeypatch.setenv(name, "secret-value")
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "abc")
     env = ab.clean_env()
-    assert set(env) <= {"HOME", "USER", "LOGNAME", "LANG", "TMPDIR", "SHELL", "PATH"}
+    assert set(env) <= {"HOME", "USER", "LOGNAME", "LANG", "TMPDIR", "SHELL", "PATH", "DISABLE_AUTOUPDATER"}
     assert "secret-value" not in env.values()
     prompt = af.build_binary_prompt(binary_question(), af.NO_BRIEF)
     assert "secret-value" not in " ".join(ab.command_for(prompt, "sonnet", "high"))
@@ -441,7 +441,7 @@ def make_bot(tmp_path, answers: dict[str, object]) -> AgentForecaster:
 
 def test_agent_config_has_three_claude_runs_and_no_paid_fallback(tmp_path) -> None:
     config = agent_config(build_config("micro"), tmp_path / "c.jsonl")
-    assert [s.model for s in config.ensemble] == ["claude-cli/sonnet"] * 3
+    assert [s.model for s in config.ensemble] == ["claude-cli/claude-fable-5-2"] * 3
     assert config.fallback_forecaster_models == () and config.profile == "agent"
     with pytest.raises(ValueError):
         AgentForecaster(config, publish_reports_to_metaculus=True)

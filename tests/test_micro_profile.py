@@ -47,7 +47,7 @@ def test_micro_does_not_change_the_other_profiles() -> None:
         assert config.second_researcher_model == "openrouter/perplexity/sonar"
         assert config.researcher_reasoning_effort == "low"
         assert config.researcher_max_tokens == 4000
-    assert set(PROFILES) == {"standard", "balanced", "eco", "frontier", "micro"}
+    assert set(PROFILES) == {"standard", "balanced", "eco", "frontier", "micro", "agent"}
 
 
 def test_environment_still_overrides_the_micro_researcher(monkeypatch: pytest.MonkeyPatch) -> None:

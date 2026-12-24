@@ -8,19 +8,28 @@ from typing import Literal
 
 import httpx
 
-BudgetProfile = Literal["standard", "balanced", "eco", "frontier", "micro"]
+BudgetProfile = Literal["standard", "balanced", "eco", "frontier", "micro", "agent"]
 
-DEFAULT_PROFILE: BudgetProfile = "standard"
+DEFAULT_PROFILE: BudgetProfile = "micro"
 
 # Never let the shared OpenRouter balance fall under this (USD). The bot refuses to
 # start, and stops between tournaments, once the spendable balance is at or below it.
 DEFAULT_MIN_BALANCE_USD = 15.50
 
 # Forecaster backend that replaces the ensemble with independent `claude -p` runs on a
-# Claude subscription (see agent_backend.py). "off" everywhere unless a run asks for it,
-# and main.py lets it run only as a dry run on given posts: it cannot post.
+# Claude subscription (see agent_backend.py). This setting is the dry run on given posts.
+# Live use goes another way: a rule of tournaments.toml with `profile = "agent"`, and only
+# on the machine that is allowed to use the subscription (agent_backend.not_ready_reason).
 AGENT_BACKENDS = ("off", "claude-cli")
 DEFAULT_AGENT_BACKEND = "off"
+
+# The live agent: AGENT_RUNS independent runs of one model a question, median of the runs.
+AGENT_MODEL = "claude-fable-5-2"
+AGENT_RUNS = 3
+AGENT_EFFORT = "high"
+AGENT_RUN_TIMEOUT_SECONDS = 600
+# The profile that takes a question the agent could not forecast.
+AGENT_RESERVE_PROFILE: BudgetProfile = "micro"
 
 
 @dataclass(frozen=True)
@@ -88,7 +97,7 @@ class BotConfig:
 
 
 PROFILES: dict[BudgetProfile, tuple[ModelSlot, ...]] = {
-    # Default since 16 Dec 2026, target <= $0.25/question. Five decorrelated forecasts
+    # Stopped since 24 Dec 2026 (no rule of tournaments.toml names it), target <= $0.25/question. Five decorrelated forecasts
     # from four labs: one strong high-effort member (GPT-6.2 Sol, the metac-agent Sol bot
     # averages ~19.5/question) plus the three eco members and a cheap xAI member (Grok is
     # weak solo but the most valuable ensemble member in the Mantic study, so weight < 1).
@@ -213,7 +222,7 @@ PROFILES: dict[BudgetProfile, tuple[ModelSlot, ...]] = {
         ),
     ),
     # Cheap profile: target <= $0.05/question with live web research kept. Used only where a
-    # rule of tournaments.toml names it (a measurement round); the default stays `standard`.
+    # rule of tournaments.toml names it, and as the reserve of the live `agent` profile.
     # Three cheap members from three labs; one search route (see PROFILE_OVERRIDES).
     # Weights are untested guesses. List prices checked on OpenRouter on 18 Dec 2026
     # (USD per 1M tokens in/out): gemini-3.8-flash 0.825/4.125, glm-5.3 0.0697/1.40,
@@ -245,6 +254,19 @@ PROFILES: dict[BudgetProfile, tuple[ModelSlot, ...]] = {
             max_tokens=6000,
         ),
     ),
+    # Independent `claude -p` runs on the subscription of the machine's owner. Each run does
+    # its own web research, so the research settings above are not used. Only AgentForecaster
+    # can run it (agent_forecaster.py); where the tool may not run, `micro` takes its place.
+    "agent": tuple(
+        ModelSlot(
+            name=f"agent_{number}",
+            family="claude-cli",
+            model=f"claude-cli/{AGENT_MODEL}",
+            reasoning_effort=AGENT_EFFORT,
+            timeout=AGENT_RUN_TIMEOUT_SECONDS,
+        )
+        for number in range(1, AGENT_RUNS + 1)
+    ),
 }
 
 # Per-profile changes to the research route. A profile not listed here keeps the
@@ -260,6 +282,10 @@ PROFILE_OVERRIDES: dict[str, dict[str, object]] = {
         "researcher_fallback_model": "openrouter/openai/gpt-6-luna:online",
         "second_researcher_model": None,
     },
+    # No paid last-resort model inside the agent: the reserve is the whole `micro` profile.
+    # The subscription pays for the runs; only the rescue of a badly formatted answer costs
+    # OpenRouter money (under a cent), so little is held back per question.
+    "agent": {"fallback_forecaster_models": (), "per_question_reserve_usd": 0.05},
 }
 
 

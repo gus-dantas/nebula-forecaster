@@ -6,8 +6,10 @@
 # slug or id (lower case; `*` stands for any text). mode = "on" forecasts, mode = "off"
 # never lists the tournament, so it costs nothing.
 # Two optional keys belong to one rule alone:
-#   profile = "micro"     the budget profile used for that tournament (default: the profile
-#                         the run was started with, `standard` on both runners);
+#   profile = "agent"     the budget profile used for that tournament (default: the profile
+#                         the run was started with, `micro` on both runners). "agent" runs
+#                         only on the owner's Mac, on the owner's Claude subscription; in the
+#                         cloud, and for a question the agent fails on, `micro` takes its place;
 #   max_questions = 74    the spending cap written as a count: the most questions the bot
 #                         account may forecast there. The count is read from Metaculus, so
 #                         both runners see the same number; if it cannot be read, the
@@ -25,8 +27,8 @@ default = "off"
 [[rule]]
 match = ["fall-futureeval-2026", "33121"]
 mode = "on"
-profile = "micro"
-why = "Fall 2026: no prize in reach, kept as a measurement until the last question (6 Jan). The standard profile was stopped on 24 Dec 2026 by the owner's order: it spends balance with no prize in sight"
+profile = "agent"
+why = "Fall 2026: no prize in reach, kept to measure the agent live until the last question (6 Jan). Owner's order of 24 Dec 2026: the agent instead of the paid profiles, micro only as the reserve"
 
 [[rule]]
 match = "market-pulse-26q4"
@@ -41,6 +43,6 @@ why = "New Market Pulse quarter: off until its spending cap is settled. To enter
 [[rule]]
 match = "minibench*"
 mode = "on"
-profile = "micro"
+profile = "agent"
 max_questions = 74
-why = "MiniBench: refused as a prize ticket (3.6% of outside bots paid in the last round). A round is a measurement of the cheap profile only: about 60 questions at US$0.02, capped at 74 questions = US$1.50 a round"
+why = "MiniBench: the live measurement of the agent (round of 28 Dec 2026, owner's order of 24 Dec). About 60 questions a round. If micro had to take all of them, the cap of 74 questions keeps the round under US$1.50"

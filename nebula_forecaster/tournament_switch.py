@@ -30,7 +30,7 @@ ENV_FILE = "NEBULA_TOURNAMENT_SWITCH_FILE"
 MODES = ("on", "off")
 # Budget profiles a rule may name. Kept equal to config.BudgetProfile by a test (this module
 # stays free of the bot's imports).
-PROFILES = ("standard", "balanced", "eco", "frontier", "micro")
+PROFILES = ("standard", "balanced", "eco", "frontier", "micro", "agent")
 
 # Other names of the same tournament: the library gives the season as a number, the
 # tournament list gives it as a slug. A rule written with either one covers both.

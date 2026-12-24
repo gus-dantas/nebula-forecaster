@@ -4,7 +4,8 @@ Open-source, fully autonomous AI forecasting bot built for the [Metaculus Future
 
 ## Architecture Highlights
 
-- **Decorrelated 5-member, 4-lab ensemble (default `standard` profile):** `gpt-6.2-sol` at high reasoning effort (weight 1.3), `gpt-6.1-terra`, `claude-sonnet-5.5`, `gemini-4-hydrogen` and `x-ai/grok-4.3`, all via OpenRouter. Measured cost about US$0.16 per question. Other profiles: `eco` (3 members, about US$0.09), `balanced`, `frontier` and `micro` (3 cheap members, one search route, about US$0.02; measured on few questions). `tournaments.toml` says which tournaments the bot plays and may give one tournament its own profile and a cap on the number of questions.
+- **Live design (`agent` profile, `tournaments.toml`):** three independent runs of an agent that does its own web research, on one local machine, with the cheap `micro` ensemble as reserve (section "The agent" below).
+- **Decorrelated 5-member, 4-lab ensemble (`standard` profile, not in use since 24 Dec 2026):** `gpt-6.2-sol` at high reasoning effort (weight 1.3), `gpt-6.1-terra`, `claude-sonnet-5.5`, `gemini-4-hydrogen` and `x-ai/grok-4.3`, all via OpenRouter. Measured cost about US$0.16 per question. Other profiles: `eco` (3 members, about US$0.09), `balanced`, `frontier` and `micro` (the default: 3 cheap members, one search route, about US$0.02; measured on few questions). `tournaments.toml` says which tournaments the bot plays and may give one tournament its own profile and a cap on the number of questions.
 - **Coverage first:** one surviving member is enough to post (`required_successful_predictions=0`). If every member fails, cheap fallback forecasters (`claude-haiku-5.5`, then `deepseek-v4-pro`) answer instead of skipping. A research failure never blocks the forecast.
 - **Fault-isolated, two-route research:**
   - Route 1: native web-search synthesis (`:online` via OpenRouter)
@@ -41,7 +42,7 @@ uv run python main.py --dry-run --only-posts 12345 67890
 Run live on active tournaments (seasonal FutureEval + MiniBench + Market Pulse; a new season or Market Pulse quarter is found by itself from the Metaculus tournament list: bots-only leaderboard, or a Market Pulse that includes bots):
 
 ```bash
-uv run python main.py --mode tournament --profile standard --min-balance-usd 15.5
+uv run python main.py --mode tournament --profile micro --min-balance-usd 15.5
 ```
 
 ## Two runners: a local machine and the cloud workflow
@@ -50,13 +51,15 @@ Question windows are three hours long, so one machine that goes offline misses q
 The bot can run in two places at once, on the same Metaculus account and OpenRouter key,
 without ever forecasting a question twice:
 
-| Question age (minutes) | 0 to 30 | 40 to 125 | 140 and later |
+| Question age (minutes) | 0 to 60 | 78 to 140 | 155 and later |
 | --- | --- | --- | --- |
 | Who may start a forecast | local | cloud | local (rescue) |
-| Must be posted before | 38 | 138 | close |
+| Must be posted before | 75 | 153 | close |
 
 - **Time split** (`nebula_forecaster/ownership.py`): each runner only starts questions in its own slice and must post inside it. The gaps are longer than the slack, so a slow run cannot post into the other slice. Market Pulse uses minutes before the moment its spot score is taken: the close, or an earlier `spot_scoring_time` (some questions are scored days before they close; after that moment the bot skips them, because a forecast there costs money and earns nothing).
-- **Live check:** right before spending and right before posting, the runner re-reads the question and skips it when a forecast is already there.
+- **Live check:** right before spending and right before posting, the runner re-reads the question and skips it when a forecast is already there. The time slice is checked again after that read, and once more right before each request with a forecast leaves, in case the machine slept. A forecast that got no clear answer is looked up on Metaculus; when that fails too, nobody on this machine forecasts the question again.
+- **Comment:** every forecast gets its private comment with the reasoning. A comment that fails is sent again alone (never the forecast); if it still fails, its text is kept in `unsent-comments/` next to the captures file and the row says `comment_posted: false`.
+- **Named posts:** `--only-posts` refuses to start without `--dry-run`, `--claims-only` or `--live`, because it posts over a forecast that is already there.
 - **Handshake** (`nebula_forecaster/cloud_gate.py`): the cloud workflow forecasts nothing in its first 90 minutes, and the local machine follows the split as soon as it sees a live cloud run in the public run list. If GitHub cannot be read, both take the safe side.
 - **Money:** both stop at the balance floor (15.50 by default) and each keeps a reserve for the question the other may be paying for. Below the floor a run ends cleanly with a warning.
 
@@ -70,18 +73,21 @@ The cloud workflow is `.github/workflows/forecast.yml`. It needs the repository 
 
 **How the cloud keeps running.** GitHub's `schedule` trigger is not reliable enough for questions that stay open 3 hours: here it fired 1 to 5 times a day. So each live run ends with a `chain` job that asks GitHub for the next run about 10 minutes later (`nebula_forecaster/chain.py`). Only the newest active live run asks, so scheduled runs and the chain never multiply. The wait is a 10-minute wait timer on the `chain-wait` environment; without the timer the job sleeps instead, so runs never follow each other fast. The chain stops when `ENABLE_SCHEDULE` is not `true`, when a required secret is missing, and after a dry run. The schedule stays as the way a broken chain starts again.
 
-## Experimental: an agent backend on a Claude subscription (off by default, dry run only)
+## The agent (local machine only)
 
-`--agent-backend claude-cli` (or `NEBULA_AGENT_BACKEND=claude-cli`) replaces the model ensemble with three independent runs of the `claude` command-line tool, signed in on the machine with a Claude subscription. Each run does its own web research (search and page reads only, resolution source first) and never sees a shared briefing; binary answers are combined by the median, numeric and multiple-choice answers by the usual mix.
+A rule in `tournaments.toml` with `profile = "agent"` gives a tournament to three independent runs of the official `claude` command-line tool, signed in on the owner's own machine with the owner's own subscription. Each run does its own web research (search and page reads only, resolution source first) and never sees a shared briefing; binary answers are combined by the median, numeric and multiple-choice answers by the usual mix.
+
+- **Where it runs:** only on a local machine that sets `NEBULA_AGENT_LIVE=1`. The cloud workflow has no sign-in for the tool and refuses to use it: there the same rule means the `micro` profile.
+- **Reserve:** a question the agent cannot answer (error, usage limit, usage page not readable, too little time left) goes to `micro` in the same run while it is under 60 minutes old; after that the cloud runner takes it with `micro`. What the agent did publish never goes to the reserve, so a question gets one forecast.
+- **No secrets reach the tool:** it starts with a minimal environment (no API keys, no Metaculus token) and the prompt holds only the question. Text found on web pages is treated as data, never as instructions.
+- **Usage guards** (`nebula_forecaster/agent_backend.py`): list-price caps per run, day and total; the subscription's own usage page is read before every five questions and must show the week of all models and the week of the model in use, or the agent does not start; it stops at 70% of any weekly window; a real usage limit, or a run that starts to use paid extra usage, stops it for 5 hours. The file `agent.disabled` in its state folder stops it until a person deletes it.
+- Results go to the same captures file with `profile: "agent"`; every tool run is logged in `usage.jsonl` in the state folder (seconds, searches, pages opened, list-price estimate).
+
+Dry run on chosen questions (nothing is posted):
 
 ```bash
 uv run python main.py --agent-backend claude-cli --dry-run --only-posts 12345 67890
 ```
-
-- **It cannot post.** `main.py` refuses to start the backend without `--dry-run` and `--only-posts`, and the forecaster class refuses to publish. With the setting off (the default in every profile) the live bot runs the same code as before.
-- **No secrets reach the tool:** it starts with a minimal environment (no API keys, no Metaculus token) and the prompt holds only the question. Text found on web pages is treated as data, never as instructions.
-- **Subscription guards** (`nebula_forecaster/agent_backend.py`): list-price caps per run, day and total, and a stop at 70% of the weekly usage window. When the tool reports a usage limit, the backend stops at once and writes the kill switch `runs/agent/agent.disabled`; it stays stopped until a person deletes that file. The questions left go to the `micro` profile (`--agent-fallback run`, also a dry run) or are only noted (`--agent-fallback record`).
-- Results go to the same captures file with `profile: "agent"`; every tool run is logged in `runs/agent/usage.jsonl` (seconds, searches, pages opened, list-price estimate).
 
 ## License
 

@@ -62,9 +62,13 @@ from nebula_forecaster.prompts import (
     build_multiple_choice_prompt,
     build_numeric_prompt,
 )
+from nebula_forecaster.publishing import RecordingClient
 from nebula_forecaster.research import run_research_pipeline
 
 logger = logging.getLogger(__name__)
+
+# Waits before each new try of a comment that failed while its forecast went through.
+COMMENT_RETRY_SECONDS = (5.0, 20.0, 60.0)
 
 _ACTIVE_SLOT: contextvars.ContextVar[ModelSlot | None] = contextvars.ContextVar(
     "nebula_active_slot", default=None
@@ -239,17 +243,23 @@ class NebulaForecaster(ForecastBot):
         self._balance_cache: tuple[float, float | None] = (float("-inf"), None)
         self._last_member_weights: dict[int, list[float]] = {}
         self._capture_context: dict[int, dict[str, Any]] = {}
+        # question -> (aggregate, cost, why it may not be posted), until its row is written.
+        self._outcome: dict[int, tuple[Any, float | None, str | None]] = {}
         # Questions being paid for right now: their cost is not in the balance reading yet.
         self._inflight: set[int] = set()
         self._floor_lock = asyncio.Lock()
         # (minutes since open, minutes to close) when this run took each question.
         self._started_at: dict[int, tuple[float | None, float | None]] = {}
+        # question id -> the question whose forecast is being sent now (see publishing.py).
+        self._sending: dict[int, MetaculusQuestion] = {}
         # (post id, reason) for every question this run decided not to forecast.
         self.skipped: list[tuple[int | None, str]] = []
         # --claims-only: list what this runner would forecast now, without forecasting.
         self.claims_only: bool = False
         self.claimed: list[int | None] = []
 
+        if kwargs.get("metaculus_client") is None:
+            kwargs["metaculus_client"] = RecordingClient()
         super().__init__(
             research_reports_per_question=1,
             predictions_per_research_report=len(config.ensemble),
@@ -267,6 +277,9 @@ class NebulaForecaster(ForecastBot):
             },
             **kwargs,
         )
+        if isinstance(self.metaculus_client, RecordingClient):
+            self.metaculus_client.before_send = self._check_before_send
+            self.metaculus_client.is_there = self._is_on_the_site
 
     def _seconds_until_close(self, question: MetaculusQuestion) -> float | None:
         """Seconds left before the forecast stops counting (spot scoring time or close)."""
@@ -304,12 +317,42 @@ class NebulaForecaster(ForecastBot):
             fresh = next((q for q in fresh if question_id is not None and q.id_of_question == question_id), None)
         return fresh if isinstance(fresh, MetaculusQuestion) else None
 
+    def published_here(self, question: MetaculusQuestion) -> bool:
+        """True when Metaculus accepted a forecast of this very bot object on the question."""
+        sent = getattr(self.metaculus_client, "forecast_ids", ())
+        return question.id_of_question is not None and int(question.id_of_question) in sent
+
+    def fate_unclear(self, question: MetaculusQuestion) -> bool:
+        """True when a forecast of this bot was sent and nobody could say if it arrived."""
+        unclear = getattr(self.metaculus_client, "unclear_ids", ())
+        return question.id_of_question is not None and int(question.id_of_question) in unclear
+
+    def _check_before_send(self, question_id: int) -> None:
+        """Called right before a forecast leaves, after every wait of the library.
+
+        A computer that slept in one of those waits must not post over the other runner.
+        """
+        question = self._sending.get(question_id)
+        if question is not None and self._guards_active():
+            self._assert_in_post_window(question)
+
+    def _is_on_the_site(self, question_id: int) -> bool | None:
+        """Did a forecast that got no clear answer arrive? None when nobody can say."""
+        question = self._sending.get(question_id)
+        if question is None or not question.id_of_post:
+            return None
+        self._check_before_send(question_id)  # past our window it could be the other runner's
+        fresh = self._fetch_live_question(int(question.id_of_post), question_id)
+        return None if fresh is None else bool(fresh.already_forecasted)
+
     async def _forecast_already_posted(self, question: MetaculusQuestion) -> bool:
         """True when Metaculus now shows a forecast from this account on the question.
 
         The other runner may have posted after this run listed the question. When the
         check itself fails we go on: a missed question costs more than a rare repeat.
         """
+        if self.published_here(question):
+            return True
         post_id = question.id_of_post
         if not post_id:
             return False
@@ -380,17 +423,67 @@ class NebulaForecaster(ForecastBot):
         return await super().forecast_questions(claim, return_exceptions=return_exceptions)
 
     async def _run_individual_question(self, question: MetaculusQuestion) -> Any:
+        error: BaseException | None = None
+        comment_posted: bool | None = None
         try:
             return await super()._run_individual_question(question)
+        except BaseException as exc:
+            error = exc
+            raise
         finally:
             # The spend of this question shows up in the next balance reading, not the cached one.
             self._inflight.discard(self._qid(question))
             self._balance_cache = (float("-inf"), None)
+            if question.id_of_question is not None:
+                self._sending.pop(int(question.id_of_question), None)
+            try:
+                comment_posted = await self._settle_comment(question)
+            finally:
+                # Written after publishing, so `published` says what happened, not what was planned.
+                self._record_capture(question, error, comment_posted)
+
+    async def _settle_comment(self, question: MetaculusQuestion) -> bool | None:
+        """Send again, alone, a comment that failed. True: posted; None: no forecast was published.
+
+        The reasoning of every forecast must be on Metaculus, and the forecast itself must not
+        be made twice for it. A comment that still fails is kept in a file next to the captures.
+        """
+        client = self.metaculus_client
+        if not isinstance(client, RecordingClient) or not self.published_here(question):
+            return None
+        post_id = int(question.id_of_post or 0)
+        text = client.take_unsent_comment(post_id)
+        if text is None:
+            return True
+        for wait in COMMENT_RETRY_SECONDS:
+            await asyncio.sleep(wait)
+            try:
+                await asyncio.to_thread(client.send_comment, post_id, text)
+                return True
+            except Exception as exc:
+                logger.warning("Comment on post %s failed again: %s", post_id, str(exc)[:300])
+        try:
+            folder = Path(self.bot_config.captures_path).parent / "unsent-comments"
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / f"{post_id}-{self._qid(question)}.md").write_text(text, encoding="utf-8")
+        except OSError as exc:
+            logger.warning("The comment on post %s could not be kept: %s", post_id, exc)
+        logger.error("Post %s has a forecast without its comment.", post_id)
+        return False
 
     async def _assert_may_post(self, question: MetaculusQuestion) -> None:
         """Last check before a forecast is published: still our window, still no forecast."""
         if not self._guards_active():
             return
+        self._assert_in_post_window(question)
+        if await self._forecast_already_posted(question):
+            reason = "a forecast appeared on Metaculus while this run worked (live check before posting)"
+            self._note_skip(question, reason)
+            raise QuestionSkipped(f"Skipping post {question.id_of_post}: {reason}.")
+        # The live check can take long (a slow site, a computer that went to sleep).
+        self._assert_in_post_window(question)
+
+    def _assert_in_post_window(self, question: MetaculusQuestion) -> None:
         runner = self.bot_config.runner
         age, to_close, market_pulse = self._window_args(question)
         started_age, started_to_close = self._started_at.get(self._qid(question), (None, None))
@@ -403,10 +496,6 @@ class NebulaForecaster(ForecastBot):
             started_to_close_min=started_to_close,
         ):
             reason = f"finished after the {runner} runner's post deadline; leaving it to the other runner"
-            self._note_skip(question, reason)
-            raise QuestionSkipped(f"Skipping post {question.id_of_post}: {reason}.")
-        if await self._forecast_already_posted(question):
-            reason = "a forecast appeared on Metaculus while this run worked (live check before posting)"
             self._note_skip(question, reason)
             raise QuestionSkipped(f"Skipping post {question.id_of_post}: {reason}.")
 
@@ -567,13 +656,28 @@ class NebulaForecaster(ForecastBot):
             predictions=valid_predictions,
         )
 
-    def _record_capture(self, question: MetaculusQuestion, aggregate: Any, not_posted: str | None = None) -> None:
+    def _record_capture(
+        self, question: MetaculusQuestion, error: BaseException | None, comment_posted: bool | None
+    ) -> None:
         """Append one row per forecast: every member value plus the aggregate and cost.
+
+        A question that never got an aggregate (skipped, or every model failed) has no row.
 
         These rows are the raw material for later calibration (e.g. Platt scaling) once
         questions resolve, and for spotting members that fail or drift.
         """
-        ctx = self._capture_context.pop(self._qid(question), {})
+        qid = self._qid(question)
+        ctx = self._capture_context.pop(qid, {})
+        if qid not in self._outcome:
+            return
+        aggregate, cost, not_posted = self._outcome.pop(qid)
+        # Publishing that ended without an error is a published forecast; after an error it is
+        # one only when Metaculus had accepted the forecast before that.
+        published = self.published_here(question) or (
+            bool(self.publish_reports_to_metaculus) and error is None and not_posted is None
+        )
+        if not published and not_posted is None and error is not None:
+            not_posted = f"publishing failed: {type(error).__name__}: {error}"[:300]
         try:
             path = Path(self.bot_config.captures_path)
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -585,15 +689,16 @@ class NebulaForecaster(ForecastBot):
                 "question_type": type(question).__name__,
                 "profile": self.bot_config.profile,
                 "runner": self.bot_config.runner,
-                "published": bool(self.publish_reports_to_metaculus) and not_posted is None,
-                "not_posted_reason": not_posted,
+                "published": published,
+                "not_posted_reason": None if published else not_posted,
+                "comment_posted": comment_posted,
                 "succeeded_members": ctx.get("members", []),
                 "error_count": len(errors),
                 "errors": [e[:300] for e in errors],
                 "used_fallback": ctx.get("used_fallback", False),
                 "research_chars": ctx.get("research_chars"),
                 "aggregate": summarize_prediction(aggregate),
-                "cost_usd": _current_question_cost(),
+                "cost_usd": cost,
             }
             with path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(row) + "\n")
@@ -606,12 +711,16 @@ class NebulaForecaster(ForecastBot):
         question: MetaculusQuestion,
     ) -> PredictionTypes:
         aggregate = await self._aggregate_core(predictions, question)
+        # The cost is only known in here, inside the cost manager of this question.
+        cost = _current_question_cost()
         try:
             await self._assert_may_post(question)
         except QuestionSkipped as skip:
-            self._record_capture(question, aggregate, not_posted=str(skip))
+            self._outcome[self._qid(question)] = (aggregate, cost, str(skip))
             raise
-        self._record_capture(question, aggregate)
+        self._outcome[self._qid(question)] = (aggregate, cost, None)
+        if question.id_of_question is not None:
+            self._sending[int(question.id_of_question)] = question
         return aggregate
 
     async def _aggregate_core(

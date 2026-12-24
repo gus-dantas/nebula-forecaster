@@ -1,20 +1,23 @@
-"""The bot's pipeline with `claude -p` runs as the forecasters. Dry run only: it never posts.
+"""The bot's pipeline with `claude -p` runs as the forecasters.
 
 What changes against `NebulaForecaster`, which it extends and does not edit:
   - no research step: each run does its own research with web search and page fetch;
-  - 3 independent runs of the same model instead of 3 to 5 different models;
+  - independent runs of the same model instead of 3 to 5 different models;
   - the answer is read from its last lines by exact pattern first (costs nothing); only when
     that fails the bot's usual parse path runs (parser model, then pattern, then rescue);
   - binary: the median of the runs; multiple choice and numeric: the bot's usual mix;
   - when Claude answers with a usage limit, the questions left go to the `micro` profile.
-Off by default: only `BotConfig.agent_backend = "claude-cli"` together with a dry run on
-given posts reaches this module (see `main.py`).
+Two ways in (see `main.py`): `BotConfig.agent_backend = "claude-cli"` with a dry run on given
+posts, which posts nothing; and the live agent, a tournament rule with `profile = "agent"` on
+the one machine that may use the subscription (`forecast_live`), where every question the
+agent did not post goes to the `micro` profile in the same run.
 """
 
 from __future__ import annotations
 
 import contextvars
 import json
+import logging
 import re
 import statistics
 import time
@@ -36,6 +39,7 @@ from forecasting_tools import (
     ReasonedPrediction,
 )
 
+from nebula_forecaster import agent_backend
 from nebula_forecaster.agent_backend import ClaudeCliLlm
 from nebula_forecaster.aggregation import (
     RawOption,
@@ -44,13 +48,16 @@ from nebula_forecaster.aggregation import (
     clamp_percentiles_to_question,
 )
 from nebula_forecaster.bot import NebulaForecaster, QuestionSkipped
-from nebula_forecaster.config import BotConfig, ModelSlot
+from nebula_forecaster.config import AGENT_MODEL, AGENT_RUN_TIMEOUT_SECONDS, BotConfig, ModelSlot
+from nebula_forecaster.ownership import may_start, minutes_to_close
 from nebula_forecaster.prompts import (
     build_binary_prompt,
     build_date_prompt,
     build_multiple_choice_prompt,
     build_numeric_prompt,
 )
+
+logger = logging.getLogger(__name__)
 
 PROFILE = "agent"
 FALLBACK_PROFILE = "agent-fallback-micro"
@@ -75,6 +82,18 @@ NO_BRIEF = (
     "search the web, open the resolution source page, search for consensus forecasts or leading "
     "indicators, and look up a historical series for the base rate. Do not answer after only one search."
 )
+# What the published comment says in the place of a research report.
+LIVE_NOTE = (
+    "No shared research report: each run below did its own web research (searches and page "
+    "fetches) before answering. The forecast combines the independent runs: their median for a "
+    "yes/no question, a weighted mix of them for the other types."
+)
+# A question this close to its end goes straight to the reserve: if an agent run failed
+# there, no time would be left for anyone else.
+LIVE_MIN_MINUTES_TO_CLOSE = 30.0
+# The usage page is read again after this many questions, so that a long batch cannot go far
+# past the stop line between two readings (the runs do not report the week of their own model).
+LIVE_QUESTIONS_PER_READING = 5
 NUMERIC_PERCENTILES = (10, 20, 40, 60, 80, 90)
 _BINARY_LINE = re.compile(
     r"^[\s*_`>#-]*Probability\s*:\s*[*_`]*\s*(\d{1,3}(?:\.\d+)?)\s*%[\s*_`.]*$", re.I
@@ -138,7 +157,7 @@ def agent_config(
     base: BotConfig,
     captures: Path | str,
     runs: int = 3,
-    model: str = "sonnet",
+    model: str = AGENT_MODEL,
     effort: str = "high",
     parallel_questions: int = 2,
 ) -> BotConfig:
@@ -150,7 +169,7 @@ def agent_config(
             model=f"claude-cli/{model}",
             reasoning_effort=effort,
             weight=1.0,
-            timeout=420,
+            timeout=AGENT_RUN_TIMEOUT_SECONDS,
             max_tokens=8000,
         )
         for i in range(runs)
@@ -166,12 +185,15 @@ def agent_config(
 
 
 class AgentForecaster(NebulaForecaster):
-    def __init__(self, config: BotConfig, llm_factory=None, **kwargs: Any) -> None:
-        kwargs.setdefault("publish_reports_to_metaculus", False)
-        kwargs.setdefault("skip_previously_forecasted_questions", False)
-        if kwargs["publish_reports_to_metaculus"]:
-            raise ValueError("AgentForecaster is a shadow: it never publishes.")
+    """Publishes only when built with `live=True`; without it, it is a shadow."""
+
+    def __init__(self, config: BotConfig, llm_factory=None, live: bool = False, **kwargs: Any) -> None:
+        kwargs.setdefault("publish_reports_to_metaculus", live)
+        kwargs.setdefault("skip_previously_forecasted_questions", live)
+        if kwargs["publish_reports_to_metaculus"] and not live:
+            raise ValueError("AgentForecaster is a shadow unless it is built with live=True.")
         super().__init__(config, **kwargs)
+        self.live = live
         make = llm_factory or (
             lambda slot: ClaudeCliLlm(
                 slot.name,
@@ -201,6 +223,13 @@ class AgentForecaster(NebulaForecaster):
                 raise QuestionSkipped(f"Skipping question {question.id_of_post}: {reason}.")
             await self._assert_above_floor(question)
             return NO_BRIEF
+
+    async def _research_and_make_predictions(self, question: MetaculusQuestion) -> Any:
+        result = await super()._research_and_make_predictions(question)
+        if self.live:
+            # NO_BRIEF is an instruction to the model; readers of the comment get the note.
+            result.research_report = LIVE_NOTE
+        return result
 
     def _active_forecaster_llm(self) -> tuple[str, Any]:
         name, llm = super()._active_forecaster_llm()
@@ -395,3 +424,88 @@ async def forecast_with_fallback(
         "real_limit": bool(backend.real_limit),
         "errors": [str(r)[:200] for r in reports if isinstance(r, BaseException)][:5],
     }
+
+
+# ---------------------------------------------------------------- live, with micro as the reserve
+
+
+async def _live_block_reason(meter: Callable[[], Any]) -> str | None:
+    """Why the agent may not start this batch, or None. Needs a good usage page of this moment."""
+    try:
+        reading = await meter()
+        if reading.get("error"):
+            logger.warning("Agent usage page: %s. Reading it once more.", reading["error"])
+            reading = await meter()
+        logger.info("Agent usage page: %s", reading.get("utilization") or reading.get("error"))
+        if reading.get("error"):
+            return f"usage page: {reading['error']}, so the share guard is blind"
+        return agent_backend.blocked_reason(agent_backend.read_usage(), datetime.now(UTC))
+    except Exception as exc:
+        logger.exception("The usage guard of the agent failed.")
+        return f"the usage guard failed: {type(exc).__name__}: {exc}"[:300]
+
+
+async def forecast_live(
+    questions: Sequence[Any],
+    bot: Any,
+    reserve: Any,
+    backend: Any = ClaudeCliLlm,
+    meter: Callable[[], Any] = agent_backend.read_meter,
+) -> list:
+    """Forecast and publish with the agent; what it did not publish goes to `reserve`.
+
+    Returns the reports and errors of the run. A question the agent failed on counts by what
+    the reserve did with it. Both bots check the time slice of this machine and the live
+    forecast on Metaculus before they start and before they publish, so a question the cloud
+    took meanwhile is not forecast again. What the agent did publish is known from its own
+    client, also when the live check cannot be read, and never goes to the reserve.
+    No error of the agent leaves this function: the reserve must always get its turn.
+    """
+    runner = bot.bot_config.runner
+    fresh = [
+        q
+        for q in questions
+        if not getattr(q, "already_forecasted", False)
+        and may_start(runner, *bot._window_args(q))
+    ]
+    if not fresh:
+        return []
+    late = []
+    for question in fresh:
+        left = minutes_to_close(question)
+        if left is not None and left < LIVE_MIN_MINUTES_TO_CLOSE:
+            late.append(question)
+    batch = [q for q in fresh if not any(q is other for other in late)]
+    posted: list = []
+    for start in range(0, len(batch), LIVE_QUESTIONS_PER_READING):
+        reason = backend.limit_reason or await _live_block_reason(meter)
+        if reason:
+            logger.warning("Agent not started: %s. The %s profile takes over.", reason, reserve.bot_config.profile)
+            break
+        try:
+            results = await bot.forecast_questions(
+                batch[start : start + LIVE_QUESTIONS_PER_READING], return_exceptions=True
+            )
+        except Exception as exc:
+            logger.exception("The agent stopped with an error.")
+            results = [exc]
+        posted += [r for r in results if not isinstance(r, BaseException)]
+        for error in results:
+            if isinstance(error, BaseException):
+                logger.warning("Agent did not publish a forecast: %s", str(error)[:300])
+    done = {int(r.question.id_of_question) for r in posted}
+    left_over = [q for q in fresh if int(q.id_of_question) not in done and not bot.published_here(q)]
+    unclear = [q for q in left_over if bot.fate_unclear(q)]
+    if unclear:
+        # Sent, no answer, and the site could not be read. The cloud looks again in its own time.
+        logger.error("Not known if these posts got a forecast, no reserve: %s", [q.id_of_post for q in unclear])
+        left_over = [q for q in left_over if not bot.fate_unclear(q)]
+    if not left_over:
+        return posted
+    logger.warning(
+        "Reserve (%s profile) takes %d question(s): %s",
+        reserve.bot_config.profile,
+        len(left_over),
+        [q.id_of_post for q in left_over],
+    )
+    return posted + list(await reserve.forecast_questions(left_over, return_exceptions=True))

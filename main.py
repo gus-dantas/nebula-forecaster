@@ -19,10 +19,12 @@ import dotenv
 import httpx
 from forecasting_tools import MetaculusClient, MonetaryCostManager
 
+from nebula_forecaster import agent_backend
 from nebula_forecaster.bot import NebulaForecaster, find_skip
 from nebula_forecaster.cloud_gate import cloud_armed_now
 from nebula_forecaster.config import (
     AGENT_BACKENDS,
+    AGENT_RESERVE_PROFILE,
     DEFAULT_MIN_BALANCE_USD,
     DEFAULT_PROFILE,
     BotConfig,
@@ -218,6 +220,28 @@ def _filter_market_pulse_due(
     return due
 
 
+async def _forecast_tournament_with_agent(
+    bot: NebulaForecaster,
+    reserve: NebulaForecaster,
+    client: MetaculusClient,
+    tid: int | str,
+    config: BotConfig,
+    limit: int | None = None,
+) -> list:
+    """The tournament's due questions with the live agent; `reserve` takes what it leaves."""
+    from nebula_forecaster.agent_forecaster import forecast_live
+
+    questions = client.get_all_open_questions_from_tournament(tid)
+    if _is_market_pulse(tid):
+        questions = _filter_market_pulse_due(
+            questions,
+            min_seconds=config.min_seconds_before_close,
+            max_seconds=config.market_pulse_max_seconds_before_close,
+        )
+    fresh = [q for q in questions if not getattr(q, "already_forecasted", False)]
+    return await forecast_live(fresh if limit is None else fresh[:limit], bot, reserve)
+
+
 async def _forecast_tournament(
     bot: NebulaForecaster,
     client: MetaculusClient,
@@ -308,7 +332,6 @@ async def _run_agent_dry(args: argparse.Namespace, config: BotConfig) -> int:
 
     Exit status: 0 done, 1 a question failed, 3 a subscription guard said not to start.
     """
-    from nebula_forecaster import agent_backend
     from nebula_forecaster.agent_forecaster import (
         FALLBACK_PROFILE,
         AgentForecaster,
@@ -363,12 +386,23 @@ async def _run(args: argparse.Namespace) -> int:
         runner=args.runner,
         agent_backend=getattr(args, "agent_backend", None),
     )
+    if config.profile == "agent":
+        logger.error("The agent profile runs only through a rule of tournaments.toml; refusing to start.")
+        return 2
     if config.agent_backend != "off" and not (args.dry_run and args.only_posts):
-        # The backend uses a person's Claude subscription. Until its owner allows live use
-        # it runs only as a dry run on named posts, so it can post nothing.
+        # This switch is the test bench: a dry run on named posts, so it can post nothing.
+        # Live use goes through a rule of tournaments.toml with profile = "agent".
         logger.error(
             "Agent backend %s runs only with --dry-run and --only-posts; refusing to start.",
             config.agent_backend,
+        )
+        return 2
+    if getattr(args, "only_posts", None) and not (
+        args.dry_run or args.claims_only or getattr(args, "live", False)
+    ):
+        logger.error(
+            "--only-posts publishes over a forecast that is already there. Add --dry-run to test, "
+            "or --live to really publish; refusing to start."
         )
         return 2
     floor = config.min_balance_usd
@@ -435,6 +469,26 @@ async def _run(args: argparse.Namespace) -> int:
             bots[profile].claims_only = bool(args.claims_only)
         return bots[profile], configs[profile]
 
+    def live_agent() -> tuple[NebulaForecaster | None, str]:
+        """(the publishing agent, "") or (None, why this run may not use it)."""
+        if args.dry_run or args.claims_only:
+            return None, "a run that publishes nothing does not use the subscription on tournament questions"
+        why = agent_backend.not_ready_reason(config.runner)
+        if why:
+            return None, why
+        if "agent" not in bots:
+            from nebula_forecaster.agent_forecaster import AgentForecaster
+
+            agent_backend.use_live_limits()
+            configs["agent"] = build_config(
+                profile="agent",
+                max_run_cost_usd=args.max_cost_usd,
+                min_balance_usd=args.min_balance_usd,
+                runner=args.runner,
+            )
+            bots["agent"] = AgentForecaster(configs["agent"], live=True)
+        return bots["agent"], ""
+
     reports = []
     with MonetaryCostManager(config.max_run_cost_usd) as cost_manager:
         if args.only_posts:
@@ -482,8 +536,28 @@ async def _run(args: argparse.Namespace) -> int:
                     profile,
                     f", room for {room} more question(s)" if room is not None else "",
                 )
-                t_bot, t_config = bot_for(profile)
-                batch = await _forecast_tournament(t_bot, client, tid, t_config, limit=room)
+                agent = None
+                if profile == "agent":
+                    try:
+                        agent, why = live_agent()
+                    except Exception as exc:
+                        logger.exception("The agent could not be set up.")
+                        agent, why = None, f"{type(exc).__name__}: {exc}"
+                    if agent is None:
+                        profile = AGENT_RESERVE_PROFILE
+                        logger.info("The agent does not run here (%s); profile %s instead.", why, profile)
+                t_bot, t_config = bot_for(profile if agent is None else AGENT_RESERVE_PROFILE)
+                try:
+                    if agent is not None:
+                        batch = await _forecast_tournament_with_agent(
+                            agent, t_bot, client, tid, configs["agent"], limit=room
+                        )
+                    else:
+                        batch = await _forecast_tournament(t_bot, client, tid, t_config, limit=room)
+                except Exception as exc:
+                    # Counted as a failure of this run; the other tournaments still get theirs.
+                    logger.exception("Tournament %s stopped with an error.", tid)
+                    batch = [exc]
                 reports.extend(batch)
                 if batch:
                     mid_bal = await check_openrouter_balance()
@@ -656,7 +730,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=int,
         nargs="+",
         default=None,
-        help="Forecast only these specific Metaculus post IDs.",
+        help="Forecast only these specific Metaculus post IDs (with --dry-run, --claims-only or --live).",
+    )
+    parser.add_argument(
+        "--live",
+        action="store_true",
+        help="With --only-posts: really publish, also over a forecast that is already there.",
     )
     parser.add_argument(
         "--limit",

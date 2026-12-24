@@ -31,9 +31,10 @@ on:
       profile:
         description: "Ensemble budget profile"
         required: true
-        default: "standard"
+        default: "micro"
         type: choice
         options:
+          - micro
           - standard
           - balanced
           - eco
@@ -113,7 +114,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           MAX_RUN_COST_USD: "8.0"
           MODE: ${{ inputs.mode || 'tournament' }}
-          PROFILE: ${{ inputs.profile || 'standard' }}
+          PROFILE: ${{ inputs.profile || 'micro' }}
           DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
         run: |
           DRY_FLAG=""
@@ -129,7 +130,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: cloud-run-${{ github.run_id }}
-          path: runs/captures.jsonl
+          path: |
+            runs/captures.jsonl
+            runs/unsent-comments/
           if-no-files-found: ignore
           retention-days: 90
 

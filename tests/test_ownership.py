@@ -95,9 +95,9 @@ def test_gaps_are_longer_than_the_slack_after_the_last_start() -> None:
 
 def test_every_three_hour_question_has_an_owner_most_of_the_time() -> None:
     owned = [owner_now(age) for age in range(0, 179)]
-    assert owned[5] == "local" and owned[60] == "cloud" and owned[150] == "local"
-    assert owned.count("nobody") <= 25  # two short hand-over gaps
-    assert owned.count("cloud") >= 80  # the cloud gets at least five 15-minute triggers
+    assert owned[5] == "local" and owned[100] == "cloud" and owned[160] == "local"
+    assert owned.count("nobody") <= 35  # two short hand-over gaps
+    assert owned.count("cloud") >= 60  # the cloud gets at least four 15-minute triggers
 
 
 def test_unknown_open_time_has_exactly_one_owner_and_any_is_unrestricted() -> None:
@@ -139,8 +139,8 @@ async def test_cloud_leaves_a_young_question_to_the_local_machine(tmp_path) -> N
 async def test_local_leaves_a_mid_window_question_to_the_cloud_then_rescues_it(tmp_path) -> None:
     bot = _bot(tmp_path, "local")
     bot._forecast_already_posted = AsyncMock(return_value=False)  # type: ignore[method-assign]
-    assert await bot.forecast_questions([_question(age_min=70)], return_exceptions=True) == []
-    reports = await bot.forecast_questions([_question(age_min=150)], return_exceptions=True)
+    assert await bot.forecast_questions([_question(age_min=100)], return_exceptions=True) == []
+    reports = await bot.forecast_questions([_question(age_min=160)], return_exceptions=True)
     assert len(reports) == 1 and not isinstance(reports[0], BaseException)
 
 
@@ -150,7 +150,7 @@ async def test_live_check_stops_a_question_the_other_runner_already_forecast(tmp
     bot = _bot(tmp_path, "cloud")
     fresh = SimpleNamespace(already_forecasted=True)
     with patch.object(NebulaForecaster, "_fetch_live_question", return_value=fresh) as fetch:
-        reports = await bot.forecast_questions([_question(age_min=60)], return_exceptions=True)
+        reports = await bot.forecast_questions([_question(age_min=100)], return_exceptions=True)
     assert reports == []
     fetch.assert_called_once_with(99801, 99801)
     assert "already on Metaculus" in bot.skipped[0][1]
@@ -161,7 +161,7 @@ async def test_live_check_stops_a_question_the_other_runner_already_forecast(tmp
 async def test_live_check_failure_does_not_cost_the_question(tmp_path) -> None:
     bot = _bot(tmp_path, "cloud")
     with patch.object(NebulaForecaster, "_fetch_live_question", side_effect=OSError("offline")):
-        reports = await bot.forecast_questions([_question(age_min=60)], return_exceptions=True)
+        reports = await bot.forecast_questions([_question(age_min=100)], return_exceptions=True)
     assert len(reports) == 1 and not isinstance(reports[0], BaseException)
 
 
@@ -170,7 +170,7 @@ async def test_forecast_that_appears_mid_run_is_not_posted_over(tmp_path) -> Non
     bot = _bot(tmp_path, "cloud", name="cap_midrun.jsonl")
     # First check (before spending): nothing there. Second check (before posting): a forecast.
     bot._forecast_already_posted = AsyncMock(side_effect=[False, True])  # type: ignore[method-assign]
-    reports = await bot.forecast_questions([_question(age_min=60)], return_exceptions=True)
+    reports = await bot.forecast_questions([_question(age_min=100)], return_exceptions=True)
     assert len(reports) == 1 and isinstance(reports[0], BaseException)
     assert isinstance(find_skip(reports[0]), QuestionSkipped)
     row = json.loads((tmp_path / "cap_midrun.jsonl").read_text().splitlines()[-1])
@@ -182,11 +182,11 @@ async def test_forecast_that_appears_mid_run_is_not_posted_over(tmp_path) -> Non
 async def test_run_that_finishes_after_its_deadline_does_not_post(tmp_path, monkeypatch) -> None:
     bot = _bot(tmp_path, "cloud")
     bot._forecast_already_posted = AsyncMock(return_value=False)  # type: ignore[method-assign]
-    question = _question(age_min=120)  # last minutes of the cloud start window
+    question = _question(age_min=135)  # last minutes of the cloud start window
     real_now = datetime.now(UTC)
 
     async def slow_research(**_: object) -> str:
-        # The run takes 25 minutes: the clock is now past the cloud post deadline (138).
+        # The run takes 25 minutes: the clock is now past the cloud post deadline (153).
         monkeypatch.setattr(ownership, "utc_now", lambda: real_now + timedelta(minutes=25))
         return "### Research\nNothing new."
 
@@ -200,7 +200,7 @@ async def test_run_that_finishes_after_its_deadline_does_not_post(tmp_path, monk
 async def test_unrestricted_runner_needs_no_network_for_dry_runs(tmp_path) -> None:
     bot = _bot(tmp_path, "any")
     with patch.object(NebulaForecaster, "_fetch_live_question", side_effect=AssertionError("no call")):
-        reports = await bot.forecast_questions([_question(age_min=60)], return_exceptions=True)
+        reports = await bot.forecast_questions([_question(age_min=100)], return_exceptions=True)
     assert len(reports) == 1 and not isinstance(reports[0], BaseException)
 
 
@@ -336,12 +336,12 @@ async def test_simulation_cloud_covers_an_offline_mac_and_mac_covers_a_dead_clou
         for seed in range(8):
             cloud_only = await _simulate(tmp_path, seed, lambda m: False, cloud_every=15, max_run_min=8)
             assert [r for r, _ in cloud_only] == ["cloud"], (seed, cloud_only)
-            assert 40 <= cloud_only[0][1] < 138
+            assert 78 <= cloud_only[0][1] < 153
             local_only = await _simulate(tmp_path, seed, lambda m: True, cloud_every=0, max_run_min=8)
             assert [r for r, _ in local_only] == ["local"], (seed, local_only)
-            assert local_only[0][1] < 38
+            assert local_only[0][1] < 75
             late_mac = await _simulate(tmp_path, seed, lambda m: m >= 60, cloud_every=0, max_run_min=8)
-            assert [r for r, _ in late_mac] == ["local"] and late_mac[0][1] >= 140, (seed, late_mac)
+            assert [r for r, _ in late_mac] == ["local"] and late_mac[0][1] >= 155, (seed, late_mac)
 
 
 @pytest.mark.asyncio
@@ -351,7 +351,7 @@ async def test_claims_only_lists_the_question_and_never_forecasts(tmp_path) -> N
         bot.claims_only = True
         bot._forecast_already_posted = AsyncMock(return_value=False)
         young = _question(age_min=5, post_id=901)
-        mid = _question(age_min=60, post_id=902)
+        mid = _question(age_min=100, post_id=902)
         assert await bot.forecast_questions([young, mid], return_exceptions=True) == []
         assert bot.claimed == expected
         assert all(llm.invoke.await_count == 0 for llm in bot._slot_llms.values())

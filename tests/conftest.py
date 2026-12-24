@@ -23,6 +23,9 @@ def _offline(monkeypatch: pytest.MonkeyPatch):
         "GITHUB_REPOSITORY",
         "NEBULA_RUNNER",
         "NEBULA_AGENT_BACKEND",
+        "NEBULA_AGENT_LIVE",
+        "NEBULA_AGENT_STATE_DIR",
+        "CI",
     ):
         monkeypatch.delenv(var, raising=False)
     blocked = AsyncMock(side_effect=RuntimeError("network disabled in tests"))

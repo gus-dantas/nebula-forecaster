@@ -4,9 +4,12 @@ Two runners share one Metaculus account and one OpenRouter key. They cannot see 
 other's locks, so they never work on the same question at the same time. Ownership is
 decided by the clock alone, which both runners read from the same Metaculus timestamps:
 
-    question age (minutes)   0 ---- 30 .. 40 ---------- 125 .. 140 ---------->
-    may START a forecast     [ local ]    [    cloud     ]      [ local rescue ]
-    must have POSTED before        38                  138
+    question age (minutes)   0 -------- 60 .. 78 ------ 140 .. 155 ---------->
+    may START a forecast     [   local   ]    [  cloud  ]      [ local rescue ]
+    must have POSTED before            75              153
+
+Tournament questions stay open for 180 minutes. The first slice is the longest because the
+local machine runs the agent, which needs minutes a question and works on a few at a time.
 
 The gaps between windows are longer than the slack between the last allowed start and
 the post deadline, so a slow run can never post into the other runner's window. Each
@@ -35,12 +38,12 @@ class RunnerWindows:
     """Minutes. Keep scripts/check_metaculus_open.py (OpenBot routine) in sync."""
 
     # Regular questions: split by minutes since the question opened.
-    local_start_until: float = 30.0
-    local_post_until: float = 38.0
-    cloud_start_from: float = 40.0
-    cloud_start_until: float = 125.0
-    cloud_post_until: float = 138.0
-    local_rescue_from: float = 140.0
+    local_start_until: float = 60.0
+    local_post_until: float = 75.0
+    cloud_start_from: float = 78.0
+    cloud_start_until: float = 140.0
+    cloud_post_until: float = 153.0
+    local_rescue_from: float = 155.0
     # Market Pulse: split by minutes left before the close (forecast window is the last 12 h).
     mp_local_start_above: float = 420.0
     mp_local_post_above: float = 405.0

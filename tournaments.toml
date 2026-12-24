@@ -25,12 +25,13 @@ default = "off"
 [[rule]]
 match = ["fall-futureeval-2026", "33121"]
 mode = "on"
-why = "Fall 2026: no prize in reach, kept as a measurement. About 29 questions still to open (306 listed, 277 opened on 20 Dec), about US$4; every question opened in the last 21 days resolves before 20 Jan"
+profile = "micro"
+why = "Fall 2026: no prize in reach, kept as a measurement until the last question (6 Jan). The standard profile was stopped on 24 Dec 2026 by the owner's order: it spends balance with no prize in sight"
 
 [[rule]]
 match = "market-pulse-26q4"
-mode = "on"
-why = "Market Pulse 26Q4: no prize in reach, kept as a measurement. 8 sub-questions open on 20 Dec, about US$1; the first scored reading of the bot on market questions"
+mode = "off"
+why = "Market Pulse 26Q4: no prize in reach; it ran on the standard profile, stopped on 24 Dec 2026 by the owner's order"
 
 [[rule]]
 match = "market-pulse-*"

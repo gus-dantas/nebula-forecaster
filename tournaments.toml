@@ -17,6 +17,12 @@
 # A rule without them changes no model, prompt or aggregation.
 # A mistake in this file turns every tournament off (the safe side) and the run says why.
 #
+# THE TWO COPIES DIFFER ON PURPOSE since 25 Dec 2026, in one word: the mode of the Fall rule.
+# GitHub's copy says "off", the Mac's working copy says "on". The cloud can only run the paid
+# `micro` profile, and by the owner's order `micro` publishes in the main season only after a
+# measured score above zero per question. So the cloud leaves Fall alone and the agent answers
+# there from the Mac. Never copy one file over the other: edit each copy by hand.
+#
 # The numbers behind each line were measured on the public leaderboards on 20 Dec 2026.
 
 # A tournament with no rule below. "off" because a new tournament is a new front: it needs
@@ -26,9 +32,9 @@ default = "off"
 
 [[rule]]
 match = ["fall-futureeval-2026", "33121"]
-mode = "on"
+mode = "off"
 profile = "agent"
-why = "Fall 2026: no prize in reach, kept to measure the agent live until the last question (6 Jan). Owner's order of 24 Dec 2026: the agent instead of the paid profiles, micro only as the reserve"
+why = "Fall 2026: no prize in reach, kept to measure the agent live until the last question (6 Jan). Off in GitHub's copy, on in the Mac's copy, by the owner's order of 25 Dec 2026: see the note at the top"
 
 [[rule]]
 match = "market-pulse-26q4"

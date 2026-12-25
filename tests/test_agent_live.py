@@ -50,6 +50,17 @@ def _live_state(tmp_path, monkeypatch: pytest.MonkeyPatch):
     ab.ClaudeCliLlm.reset()
 
 
+@pytest.fixture
+def mac_copy(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The switch file of the Mac: GitHub's copy with one word changed, the mode of the Fall rule."""
+    rule = 'match = ["fall-futureeval-2026", "33121"]\nmode = "{}"\n'
+    text = (Path(main.__file__).parent / "tournaments.toml").read_text(encoding="utf-8")
+    assert text.count(rule.format("off")) == 1
+    path = tmp_path / "mac-tournaments.toml"
+    path.write_text(text.replace(rule.format("off"), rule.format("on")), encoding="utf-8")
+    monkeypatch.setenv("NEBULA_TOURNAMENT_SWITCH_FILE", str(path))
+
+
 def question(post: int, age: float = 5.0, window: float = 180.0, forecast: bool = False) -> BinaryQuestion:
     opened = datetime.now(UTC) - timedelta(minutes=age)
     made = BinaryQuestion(
@@ -185,12 +196,26 @@ def test_the_cloud_and_any_machine_not_named_are_refused(monkeypatch, tmp_path) 
     assert "not found" in (ab.not_ready_reason("local") or "")
 
 
-def test_the_repository_file_puts_the_agent_on_fall_and_minibench_only() -> None:
+def test_the_repository_file_keeps_the_cloud_out_of_fall_and_leaves_minibench_on() -> None:
+    """GitHub's copy is what the cloud reads, and the cloud can only run the paid profile."""
     switch = load_switch(Path(main.__file__).parent / "tournaments.toml")
+    assert switch.problem in (None, "")
+    for tid in ("fall-futureeval-2026", "33121", 33121):
+        assert switch.decide(tid)[0] == "off"
+    playing, paused = main.apply_tournament_switch([33121, "minibench", "market-pulse-26q4"], switch)
+    assert playing == ["minibench"]
+    assert [tid for tid, _ in paused] == [33121, "market-pulse-26q4"]
+    assert switch.rule_for("minibench").profile == "agent"
+    assert switch.rule_for("minibench").max_questions == 74
+    for tid in ("market-pulse-26q4", "market-pulse-27q1", "spring-futureeval-2027", "anything-else"):
+        assert switch.decide(tid)[0] == "off"
+
+
+def test_the_copy_of_the_mac_puts_the_agent_on_fall_and_minibench_only(mac_copy) -> None:
+    switch = load_switch()
     assert switch.problem in (None, "")
     for tid in ("fall-futureeval-2026", "33121", "minibench"):
         assert switch.decide(tid)[0] == "on" and switch.rule_for(tid).profile == "agent"
-    assert switch.rule_for("minibench").max_questions == 74
     for tid in ("market-pulse-26q4", "market-pulse-27q1", "spring-futureeval-2027", "anything-else"):
         assert switch.decide(tid)[0] == "off"
 
@@ -644,7 +669,7 @@ def run_args(**changes) -> argparse.Namespace:
         ({"claims_only": True}, "1", False),
     ],
 )
-async def test_which_run_uses_the_agent(monkeypatch, changes, live: str, uses_agent: bool) -> None:
+async def test_which_run_uses_the_agent(monkeypatch, mac_copy, changes, live: str, uses_agent: bool) -> None:
     monkeypatch.setenv("METACULUS_TOKEN", "x")
     monkeypatch.setenv("OPENROUTER_API_KEY", "x")
     monkeypatch.setenv("NEBULA_AGENT_LIVE", live)
@@ -673,6 +698,26 @@ async def test_which_run_uses_the_agent(monkeypatch, changes, live: str, uses_ag
 
 
 @pytest.mark.asyncio
+async def test_a_cloud_run_never_reaches_fall(monkeypatch) -> None:
+    """The cloud reads GitHub's copy: it asks for MiniBench only, and only with `micro`."""
+    monkeypatch.setenv("METACULUS_TOKEN", "x")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "x")
+    rich = AsyncMock(return_value={"status": "ok", "effective_remaining": 100.0, "usage": 1.0})
+    asked = AsyncMock(return_value=[])
+    with (
+        patch.object(main, "check_openrouter_balance", rich),
+        patch.object(main, "cloud_armed_now", lambda: (True, "test")),
+        patch.object(main, "MetaculusClient"),
+        patch.object(main, "count_forecast_questions", lambda tid: 0),
+        patch.object(main, "_discover_active_tournaments", lambda c: [33121, "minibench", "market-pulse-26q4"]),
+        patch.object(main, "_forecast_tournament", asked),
+    ):
+        assert await main._run(run_args(runner="cloud")) == 0
+    assert [call.args[2] for call in asked.await_args_list] == ["minibench"]
+    assert asked.await_args.args[0].bot_config.profile == "micro"
+
+
+@pytest.mark.asyncio
 async def test_the_agent_is_not_a_profile_of_the_command_line(monkeypatch) -> None:
     with pytest.raises(SystemExit):
         main.parse_args(["--profile", "agent"])
@@ -696,7 +741,7 @@ async def test_named_posts_need_a_clear_word_to_publish(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_an_agent_that_cannot_be_built_leaves_the_work_to_micro(monkeypatch) -> None:
+async def test_an_agent_that_cannot_be_built_leaves_the_work_to_micro(monkeypatch, mac_copy) -> None:
     monkeypatch.setenv("METACULUS_TOKEN", "x")
     monkeypatch.setenv("OPENROUTER_API_KEY", "x")
     monkeypatch.setenv("NEBULA_AGENT_LIVE", "1")
@@ -715,7 +760,7 @@ async def test_an_agent_that_cannot_be_built_leaves_the_work_to_micro(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_one_tournament_that_breaks_does_not_stop_the_others(monkeypatch) -> None:
+async def test_one_tournament_that_breaks_does_not_stop_the_others(monkeypatch, mac_copy) -> None:
     monkeypatch.setenv("METACULUS_TOKEN", "x")
     monkeypatch.setenv("OPENROUTER_API_KEY", "x")
     monkeypatch.setenv("NEBULA_AGENT_LIVE", "1")

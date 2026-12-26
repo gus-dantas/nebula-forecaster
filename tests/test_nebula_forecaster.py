@@ -18,6 +18,8 @@ from forecasting_tools import (
 )
 
 from nebula_forecaster.aggregation import (
+    RawOption,
+    RawOptionList,
     aggregate_binary,
     aggregate_multiple_choice,
     aggregate_numeric_cdfs,
@@ -27,6 +29,7 @@ from nebula_forecaster.aggregation import (
     fallback_parse_date_percentiles,
     fallback_parse_multiple_choice,
     fallback_parse_numeric_percentiles,
+    raw_option_sum,
 )
 from nebula_forecaster.bot import NebulaForecaster
 from nebula_forecaster.config import build_config
@@ -201,6 +204,33 @@ def test_fallback_parsers() -> None:
     )
     assert mc is not None
     assert sum(o.probability for o in mc.predicted_options) == pytest.approx(1.0)
+
+
+def test_one_percent_is_never_read_as_one_hundred() -> None:
+    assert fallback_parse_binary("Probability: 1%") == pytest.approx(0.01)
+    assert fallback_parse_binary("Probability: 0.8%") == pytest.approx(0.01)  # the lowest it gives
+    assert fallback_parse_binary("I would say about 1 %.") == pytest.approx(0.01)
+    assert fallback_parse_binary("Probability: 0.35") == pytest.approx(0.35)
+    assert fallback_parse_binary("Probability: 35") == pytest.approx(0.35)
+
+    names = ["None", "One", "Two", "Three", "Four"]
+    want = [96.0, 3.0, 0.5, 0.3, 0.2]
+    total = 0.96 + 0.03 + 3 * 0.005  # no option goes under half a percent
+    fair = [0.96 / total, 0.03 / total, *[0.005 / total] * 3]
+
+    for sign in ("%", ""):
+        text = "\n".join(f"{name}: {share}{sign}" for name, share in zip(names, want))
+        read = fallback_parse_multiple_choice(text, names)
+        assert read is not None
+        assert [o.probability for o in read.predicted_options] == pytest.approx(fair)
+
+    # The parser model may give the same list back in percent.
+    raw = RawOptionList(
+        predicted_options=[RawOption(option_name=n, probability=w) for n, w in zip(names, want)]
+    )
+    assert raw_option_sum(raw) == pytest.approx(1.0)
+    listed = canonicalize_option_list(raw, names)
+    assert [o.probability for o in listed.predicted_options] == pytest.approx(fair)
 
 
 def test_research_helpers_and_quant_anchor() -> None:

@@ -38,15 +38,17 @@ class RawOptionList(BaseModel):
     predicted_options: list[RawOption]
 
 
+def _option_shares(raw_list: RawOptionList | PredictedOptionList) -> list[float]:
+    """The parsed probabilities as shares of 1. One value above 1 means the whole list is in percent:
+    in 96, 3, 1 the last one is 1%, not 100%."""
+    values = [float(item.probability) for item in raw_list.predicted_options]
+    scale = 100.0 if any(v > 1.0 for v in values) else 1.0
+    return [max(0.0, min(1.0, v / scale)) for v in values]
+
+
 def raw_option_sum(raw_list: RawOptionList | PredictedOptionList) -> float:
     """Sum of parsed probabilities after converting percent-style values (e.g. 35 -> 0.35)."""
-    total = 0.0
-    for item in raw_list.predicted_options:
-        p = float(item.probability)
-        if 1.0 < p <= 100.0:
-            p /= 100.0
-        total += max(0.0, min(1.0, p))
-    return total
+    return sum(_option_shares(raw_list))
 
 
 def _logit(p: float) -> float:
@@ -131,12 +133,7 @@ def canonicalize_option_list(
     unmatched_mass = 0.0
     matched_any = False
 
-    for item in raw_list.predicted_options:
-        p = float(item.probability)
-        if p > 1.0 and p <= 100.0:
-            p = p / 100.0
-        p = max(0.0, min(1.0, p))
-
+    for item, p in zip(raw_list.predicted_options, _option_shares(raw_list)):
         name = item.option_name.strip()
         target: str | None = None
         if name in mapped:
@@ -375,16 +372,17 @@ def aggregate_numeric_cdfs(
 def fallback_parse_binary(text: str) -> float | None:
     """Deterministic regex fallback if the structured-output parser LLM fails."""
     matches = re.findall(
-        r"(?:final\s+)?probability\s*[:=]\s*\*?\*?(\d+(?:\.\d+)?)\s*%?",
+        r"(?:final\s+)?probability\s*[:=]\s*\*?\*?(\d+(?:\.\d+)?)\s*(%?)",
         text,
         flags=re.IGNORECASE,
     )
     if not matches:
-        matches = re.findall(r"(\d+(?:\.\d+)?)\s*%", text)
+        matches = re.findall(r"(\d+(?:\.\d+)?)\s*(%)", text)
     if not matches:
         return None
-    val = float(matches[-1])
-    if val > 1.0:
+    number, percent = matches[-1]
+    val = float(number)
+    if percent or val > 1.0:  # "1%" is 0.01, "0.3" is 0.3
         val /= 100.0
     if 0.0 <= val <= 1.0:
         return max(0.01, min(0.99, val))
@@ -491,15 +489,14 @@ def fallback_parse_multiple_choice(
     for opt in canonical_options:
         escaped = re.escape(opt)
         m = re.findall(
-            rf"{escaped}\s*[*_\"']*\s*[:=\-\u2013]\s*[*_]*\s*(\d+(?:\.\d+)?)\s*%?",
+            rf"{escaped}\s*[*_\"']*\s*[:=\-\u2013]\s*[*_]*\s*(\d+(?:\.\d+)?)\s*(%?)",
             text,
             flags=re.IGNORECASE,
         )
         if m:
-            val = float(m[-1])
-            if val > 1.0:
-                val /= 100.0
-            extracted.append(RawOption(option_name=opt, probability=max(0.0, min(1.0, val))))
+            number, percent = m[-1]
+            val = float(number) / 100.0 if percent else float(number)
+            extracted.append(RawOption(option_name=opt, probability=val))
     if len(extracted) < max(2, len(canonical_options) // 2):
         return None
     raw = RawOptionList(predicted_options=extracted)

@@ -6,6 +6,7 @@ What changes against `NebulaForecaster`, which it extends and does not edit:
   - the answer is read from its last lines by exact pattern first (costs nothing); only when
     that fails the bot's usual parse path runs (parser model, then pattern, then rescue);
   - binary: the median of the runs; multiple choice and numeric: the bot's usual mix;
+  - numbers: each run's six percentiles become a smooth curve (see `smooth_curve.py`);
   - when Claude answers with a usage limit, the questions left go to the `micro` profile.
 Two ways in (see `main.py`): `BotConfig.agent_backend = "claude-cli"` with a dry run on given
 posts, which posts nothing; and the live agent, a tournament rule with `profile = "agent"` on
@@ -56,6 +57,7 @@ from nebula_forecaster.prompts import (
     build_multiple_choice_prompt,
     build_numeric_prompt,
 )
+from nebula_forecaster.smooth_curve import ready_mix, smooth_distribution
 
 logger = logging.getLogger(__name__)
 
@@ -306,13 +308,15 @@ class AgentForecaster(NebulaForecaster):
         reasoning = await llm.invoke(build_numeric_prompt(question, research, lower_msg, upper_msg))
         pairs = strict_percentiles(reasoning)
         if pairs is None:
-            return await self._usual_parse(
+            parsed = await self._usual_parse(
                 reasoning, lambda: NebulaForecaster._run_forecast_on_numeric(self, question, research)
             )
-        self.answers_read["pattern"] += 1
-        percentiles = [Percentile(percentile=p / 100.0, value=v) for p, v in pairs]
-        percentiles = clamp_percentiles_to_question(percentiles, question)
-        dist = NumericDistribution.from_question(percentiles, question, standardize_cdf=True)
+            percentiles = parsed.prediction_value.declared_percentiles
+        else:
+            self.answers_read["pattern"] += 1
+            percentiles = [Percentile(percentile=p / 100.0, value=v) for p, v in pairs]
+            percentiles = clamp_percentiles_to_question(percentiles, question)
+        dist = smooth_distribution(percentiles, question)
         return ReasonedPrediction(prediction_value=dist, reasoning=reasoning)
 
     async def _run_forecast_on_date(self, question: DateQuestion, research: str) -> Any:
@@ -330,7 +334,9 @@ class AgentForecaster(NebulaForecaster):
             return max(
                 self.bot_config.binary_clip_min, min(self.bot_config.binary_clip_max, middle)
             )
-        return await super()._aggregate_core(predictions, question)
+        mix = await super()._aggregate_core(predictions, question)
+        # A date question is not a NumericQuestion: it keeps the library's path.
+        return ready_mix(mix) if isinstance(question, NumericQuestion) else mix
 
 
 # ---------------------------------------------------------------- run with the micro fallback

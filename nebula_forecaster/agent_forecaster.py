@@ -6,7 +6,8 @@ What changes against `NebulaForecaster`, which it extends and does not edit:
   - the answer is read from its last lines by exact pattern first (costs nothing); only when
     that fails the bot's usual parse path runs (parser model, then pattern, then rescue);
   - binary: the median of the runs; multiple choice and numeric: the bot's usual mix;
-  - numbers: each run's six percentiles become a smooth curve (see `smooth_curve.py`);
+  - numbers: each run's six percentiles become a smooth curve (see `smooth_curve.py`), and a
+    number with only a few possible values gets a probability per value (`value_answers.py`);
   - when Claude answers with a usage limit, the questions left go to the `micro` profile.
 Two ways in (see `main.py`): `BotConfig.agent_backend = "claude-cli"` with a dry run on given
 posts, which posts nothing; and the live agent, a tournament rule with `profile = "agent"` on
@@ -56,8 +57,10 @@ from nebula_forecaster.prompts import (
     build_date_prompt,
     build_multiple_choice_prompt,
     build_numeric_prompt,
+    build_value_prompt,
 )
 from nebula_forecaster.smooth_curve import ready_mix, smooth_distribution
+from nebula_forecaster.value_answers import outcome_names, value_distribution
 
 logger = logging.getLogger(__name__)
 
@@ -121,7 +124,9 @@ def strict_binary(text: str) -> float | None:
     return None
 
 
-def strict_options(text: str, options: list[str]) -> list[tuple[str, float]] | None:
+def strict_options(
+    text: str, options: list[str], slack: float = 0.03
+) -> list[tuple[str, float]] | None:
     """Every option with its share, from the last lines; None unless all are there and sum to 100%."""
     lines = _tail_lines(text, len(options) + 3)
     found: dict[str, float] = {}
@@ -134,7 +139,7 @@ def strict_options(text: str, options: list[str]) -> list[tuple[str, float]] | N
         if len(hits) != 1:
             return None
         found[option] = float(hits[0].group(1)) / 100.0
-    if not 0.97 <= sum(found.values()) <= 1.03:
+    if not 1 - slack <= sum(found.values()) <= 1 + slack:
         return None
     return [(option, found[option]) for option in options]
 
@@ -303,6 +308,9 @@ class AgentForecaster(NebulaForecaster):
     async def _run_forecast_on_numeric(
         self, question: NumericQuestion, research: str
     ) -> ReasonedPrediction[NumericDistribution]:
+        outcomes = outcome_names(question)
+        if outcomes:
+            return await self._forecast_every_value(question, research, outcomes)
         _, llm = self._active_forecaster_llm()
         lower_msg, upper_msg = self._bound_messages(question)
         reasoning = await llm.invoke(build_numeric_prompt(question, research, lower_msg, upper_msg))
@@ -317,6 +325,30 @@ class AgentForecaster(NebulaForecaster):
             percentiles = [Percentile(percentile=p / 100.0, value=v) for p, v in pairs]
             percentiles = clamp_percentiles_to_question(percentiles, question)
         dist = smooth_distribution(percentiles, question)
+        return ReasonedPrediction(prediction_value=dist, reasoning=reasoning)
+
+    async def _forecast_every_value(
+        self, question: NumericQuestion, research: str, outcomes: list[str]
+    ) -> ReasonedPrediction[NumericDistribution]:
+        """A number with only a few possible values: the run gives each of them a probability."""
+        _, llm = self._active_forecaster_llm()
+        bounds = self._bound_messages(question)
+        reasoning = await llm.invoke(build_value_prompt(question, research, *bounds, outcomes))
+        # A long list seldom adds up to exactly 100; every name is matched, so a wider sum is safe.
+        pairs = strict_options(reasoning, outcomes, slack=0.1)
+        if pairs is None:
+            as_options = MultipleChoiceQuestion(
+                question_text=question.question_text, options=outcomes
+            )
+            parsed = await self._usual_parse(
+                reasoning,
+                lambda: NebulaForecaster._run_forecast_on_multiple_choice(self, as_options, research),
+            )
+            read = parsed.prediction_value.predicted_options
+            pairs = [(option.option_name, option.probability) for option in read]
+        else:
+            self.answers_read["pattern"] += 1
+        dist = value_distribution(dict(pairs), question)
         return ReasonedPrediction(prediction_value=dist, reasoning=reasoning)
 
     async def _run_forecast_on_date(self, question: DateQuestion, research: str) -> Any:

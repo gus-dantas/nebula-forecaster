@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import UTC, datetime
 
 from forecasting_tools import (
@@ -239,6 +240,57 @@ def build_numeric_prompt(
         Percentile 60: XX
         Percentile 80: XX
         Percentile 90: XX
+        """
+    )
+
+
+def build_value_prompt(
+    question: NumericQuestion,
+    research: str,
+    lower_bound_message: str,
+    upper_bound_message: str,
+    outcomes: Sequence[str],
+) -> str:
+    """For a number that can take only a few values: a probability for each outcome."""
+    unit = question.unit_of_measure or "Not stated (infer carefully from the question)"
+    format_lines = "\n".join(f"{outcome}: XX%" for outcome in outcomes)
+    return clean_indents(
+        f"""
+        You are a calibrated quantitative superforecaster competing in a strict log-score tournament.
+        Today is {_today_utc()}.
+
+        Question:
+        {question.question_text}
+
+        Background:
+        {question.background_info}
+
+        Resolution Criteria:
+        {question.resolution_criteria}
+
+        Fine Print:
+        {question.fine_print}
+
+        Units for answer: {unit}
+        {lower_bound_message}
+        {upper_bound_message}
+        The answer is exactly one of the {len(outcomes)} outcomes listed at the end.
+
+        Research Brief (pay special attention to any Quantitative Volatility Anchor if present):
+        {research}
+
+        Work through these steps concisely:
+        1. Latest known value or count so far, exact date of measurement, and exact time remaining until resolution.
+        2. Base rate: how often did each of these values occur in comparable periods? Status quo vs trend.
+        3. Expert/market expectations and scheduled catalysts before resolution.
+        4. Surprise check: give every outcome its honest probability, also the unlikely ones (0.5% or 2% are fine), so a surprise does not inflict catastrophic log loss. Ensure all probabilities sum to 100%.
+
+        {timing_guards(question)}
+
+        {_conditional_disclaimer(question)}
+
+        End your response with the final probability of every outcome, using the EXACT names below, one per line:
+        {format_lines}
         """
     )
 

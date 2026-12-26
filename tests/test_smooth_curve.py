@@ -17,7 +17,7 @@ from nebula_forecaster.agent_forecaster import AgentForecaster, agent_config
 from nebula_forecaster.aggregation import aggregate_numeric_cdfs, clamp_percentiles_to_question
 from nebula_forecaster.bot import NebulaForecaster
 from nebula_forecaster.config import build_config
-from nebula_forecaster.smooth_curve import MIN_OUTSIDE, ReadyCurve, ready_mix, smooth_distribution
+from nebula_forecaster.smooth_curve import ReadyCurve, ready_mix, smooth_distribution
 
 HEIGHTS = (0.1, 0.2, 0.4, 0.6, 0.8, 0.9)
 
@@ -122,8 +122,8 @@ def test_tails_are_thinner_than_straight_lines_but_two_percent_stay_outside() ->
     band = lambda p: share_below(p, 6200) - share_below(p, 5800)  # noqa: E731
     assert band(run) > band(lines) + 0.05
     # Outside each open end the site gets about two percent; the library's lines give five.
-    assert shares_of(run)[0] == pytest.approx(MIN_OUTSIDE, abs=0.003)
-    assert 1 - shares_of(run)[-1] == pytest.approx(MIN_OUTSIDE, abs=0.003)
+    assert shares_of(run)[0] == pytest.approx(0.02, abs=0.003)
+    assert 1 - shares_of(run)[-1] == pytest.approx(0.02, abs=0.003)
     assert shares_of(lines)[0] == pytest.approx(0.05, abs=0.003)
 
 

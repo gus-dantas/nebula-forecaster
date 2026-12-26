@@ -8,11 +8,13 @@ open, and that list becomes the forecast on the question's own grid.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import re
+from collections.abc import Mapping, Sequence
 
 import numpy as np
 from forecasting_tools import DiscreteQuestion, NumericDistribution, NumericQuestion, Percentile
 
+from nebula_forecaster.aggregation import RawOptionList, option_shares
 from nebula_forecaster.smooth_curve import ReadyCurve, ready_curve
 
 MAX_VALUES = 25  # with more values the smooth curve through six percentiles does as well
@@ -40,6 +42,27 @@ def outcome_names(question: NumericQuestion) -> list[str]:
 
 def _plain_number(value: float) -> str:
     return np.format_float_positional(round(value, 10) + 0.0, trim="-")
+
+
+def parsed_shares(raw: RawOptionList, names: Sequence[str], text: str) -> dict[str, float]:
+    """The list that the parser model found in a run's `text`, only when it is the run's own list.
+
+    That means: every outcome once and by its exact name, about 100% in all, and at most a tenth
+    of it in numbers that the run did not write. Anything else raises. A name is never guessed:
+    a bare "6" is as close to "Below 6" as to "Value 6".
+    """
+    options = raw.predicted_options
+    read = [option.option_name.strip().casefold() for option in options]
+    if sorted(read) != sorted(name.casefold() for name in names):
+        raise ValueError(f"these are not the outcomes of the question: {read}")
+    if not all(0 <= option.probability <= 100 for option in options):
+        raise ValueError(f"these are not probabilities: {options}")
+    shares = dict(zip(read, option_shares(raw), strict=True))
+    written = {round(float(number), 6) for number in re.findall(r"\d+(?:\.\d+)?", text)}
+    foreign = sum(s for s in shares.values() if not {round(s, 6), round(100 * s, 6)} & written)
+    if not 0.9 <= sum(shares.values()) <= 1.1 or foreign > 0.1:
+        raise ValueError(f"this is not a list that the run wrote: {shares}")
+    return {name: shares[name.casefold()] for name in names}
 
 
 def value_distribution(shares: Mapping[str, float], question: NumericQuestion) -> ReadyCurve:

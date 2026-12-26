@@ -7,7 +7,8 @@ What changes against `NebulaForecaster`, which it extends and does not edit:
     that fails the bot's usual parse path runs (parser model, then pattern, then rescue);
   - binary: the median of the runs; multiple choice and numeric: the bot's usual mix;
   - numbers: each run's six percentiles become a smooth curve (see `smooth_curve.py`), and a
-    number with only a few possible values gets a probability per value (`value_answers.py`);
+    number with only a few possible values gets a probability per value (`value_answers.py`),
+    where a loose answer counts only if the parser model gives every value its exact name;
   - when Claude answers with a usage limit, the questions left go to the `micro` profile.
 Two ways in (see `main.py`): `BotConfig.agent_backend = "claude-cli"` with a dry run on given
 posts, which posts nothing; and the live agent, a tournament rule with `profile = "agent"` on
@@ -39,6 +40,7 @@ from forecasting_tools import (
     Percentile,
     PredictedOptionList,
     ReasonedPrediction,
+    structure_output,
 )
 
 from nebula_forecaster import agent_backend
@@ -60,7 +62,7 @@ from nebula_forecaster.prompts import (
     build_value_prompt,
 )
 from nebula_forecaster.smooth_curve import ready_mix, smooth_distribution
-from nebula_forecaster.value_answers import outcome_names, value_distribution
+from nebula_forecaster.value_answers import outcome_names, parsed_shares, value_distribution
 
 logger = logging.getLogger(__name__)
 
@@ -341,22 +343,32 @@ class AgentForecaster(NebulaForecaster):
         _, llm = self._active_forecaster_llm()
         bounds = self._bound_messages(question)
         reasoning = await llm.invoke(build_value_prompt(question, research, *bounds, outcomes))
+        text = reasoning.replace("\u2212", "-")  # the typographic minus of "Value -1"
         # A long list seldom adds up to exactly 100; every name is matched, so a wider sum is safe.
-        pairs = strict_options(reasoning, outcomes, slack=0.1)
+        pairs = strict_options(text, outcomes, slack=0.1)
         if pairs is None:
-            as_options = MultipleChoiceQuestion(
-                question_text=question.question_text, options=outcomes
-            )
-            parsed = await self._usual_parse(
-                reasoning,
-                lambda: NebulaForecaster._run_forecast_on_multiple_choice(self, as_options, research),
-            )
-            read = parsed.prediction_value.predicted_options
-            pairs = [(option.option_name, option.probability) for option in read]
+            shares = await self._usual_parse(text, lambda: self._parse_every_value(text, outcomes))
         else:
             self.answers_read["pattern"] += 1
-        dist = value_distribution(dict(pairs), question)
+            shares = dict(pairs)
+        dist = value_distribution(shares, question)
         return ReasonedPrediction(prediction_value=dist, reasoning=reasoning)
+
+    async def _parse_every_value(self, text: str, outcomes: list[str]) -> dict[str, float]:
+        """The parser model copies the list out of a loose answer. Not the bot's path for options:
+        that one matches names by likeness, and here a wrong match puts the share on a wrong value."""
+        raw = await structure_output(
+            text_to_structure=text,
+            output_type=RawOptionList,
+            model=self._parser_llm,
+            num_validation_samples=1,
+            additional_instructions=(
+                f"Every option_name MUST be one of these exact strings, each of them once: {outcomes}. "
+                'A bare number in the text stands for "Value" and that number. '
+                "Include every outcome even if its probability is 0%."
+            ),
+        )
+        return parsed_shares(raw, outcomes, text)
 
     async def _run_forecast_on_date(self, question: DateQuestion, research: str) -> Any:
         _, llm = self._active_forecaster_llm()

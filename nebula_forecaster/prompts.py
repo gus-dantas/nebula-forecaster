@@ -275,6 +275,7 @@ def build_value_prompt(
         {lower_bound_message}
         {upper_bound_message}
         The answer is exactly one of the {len(outcomes)} outcomes listed at the end.
+        "Value N" means a final result of N, or closest to N. "Below N" and "Above N", where listed, mean a result under or over all the listed values.
 
         Research Brief (pay special attention to any Quantitative Volatility Anchor if present):
         {research}

@@ -15,7 +15,12 @@ from nebula_forecaster.aggregation import RawOption, RawOptionList, aggregate_nu
 from nebula_forecaster.bot import NebulaForecaster
 from nebula_forecaster.config import build_config
 from nebula_forecaster.smooth_curve import ReadyCurve, ready_mix
-from nebula_forecaster.value_answers import MAX_VALUES, outcome_names, value_distribution
+from nebula_forecaster.value_answers import (
+    MAX_VALUES,
+    outcome_names,
+    parsed_shares,
+    value_distribution,
+)
 
 
 def few(values: int, low=0.0, step=1.0, open_low=False, open_high=False) -> NumericQuestion:
@@ -26,6 +31,17 @@ def few(values: int, low=0.0, step=1.0, open_low=False, open_high=False) -> Nume
 
 def listed(shares, names) -> str:
     return "Reasoning.\n" + "\n".join(f"{name}: {share}%" for name, share in zip(names, shares))
+
+
+def parsed(names, numbers) -> RawOptionList:
+    """What the parser model gives back."""
+    return RawOptionList(
+        predicted_options=[RawOption(option_name=n, probability=p) for n, p in zip(names, numbers)]
+    )
+
+
+def parser_model(**answer) -> patch:
+    return patch("nebula_forecaster.agent_forecaster.structure_output", AsyncMock(**answer))
 
 
 # ---------------------------------------------------------------- the names
@@ -106,6 +122,52 @@ def test_a_list_without_sense_is_refused(shares) -> None:
         value_distribution(dict(zip(outcome_names(question), shares)), question)
 
 
+# ---------------------------------------------------------------- a loose answer, read by the parser model
+
+SIX_TO_EIGHT = ["Below 6", "Value 6", "Value 7", "Value 8", "Above 8"]
+LOOSE = "| <6 | 1% |\n| 6 | 80% |\n| 7 | 12% |\n| 8 | 6.5% |\n| >8 | 0.5% |"
+
+
+@pytest.mark.parametrize("numbers", [(1, 80, 12, 6.5, 0.5), (0.01, 0.8, 0.12, 0.065, 0.005)])
+def test_the_parsers_list_may_be_in_percent_or_in_shares(numbers) -> None:
+    assert outcome_names(few(3, low=6, open_low=True, open_high=True)) == SIX_TO_EIGHT
+    shares = parsed_shares(parsed(SIX_TO_EIGHT, numbers), SIX_TO_EIGHT, LOOSE)
+    assert list(shares) == SIX_TO_EIGHT
+    assert list(shares.values()) == pytest.approx([0.01, 0.80, 0.12, 0.065, 0.005])
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        ["Below 6", "6", "Value 7", "Value 8", "Above 8"],  # a bare 6 is no nearer to Value 6 than to Below 6
+        ["<6", "6", "7", "8", ">8"],
+        ["Below 6", "6 cases", "7 cases", "8 cases", "Above 8"],
+        ["Below 6", "Value 6", "Value 6", "Value 8", "Above 8"],
+        ["Below 6", "Value 6", "Value 7", "Value 8"],
+        [*SIX_TO_EIGHT, "Value 9"],
+    ],
+)
+def test_a_name_is_never_guessed(names) -> None:
+    with pytest.raises(ValueError, match="not the outcomes"):
+        parsed_shares(parsed(names, (1, 80, 12, 6.5, 0.5, 0)), SIX_TO_EIGHT, LOOSE)
+
+
+@pytest.mark.parametrize(
+    "numbers",
+    [
+        (20, 20, 20, 20, 20),  # the run wrote no such number
+        (0, 0, 0, 0, 0),
+        (1, 12, 12, 6.5, 0.5),  # adds up to 32%
+        (1, 80, 80, 6.5, 0.5),
+        (-1, 80, 12, 6.5, 0.5),
+        (1, 80, float("nan"), 6.5, 0.5),
+    ],
+)
+def test_a_list_that_the_run_did_not_write_is_refused(numbers) -> None:
+    with pytest.raises(ValueError):
+        parsed_shares(parsed(SIX_TO_EIGHT, numbers), SIX_TO_EIGHT, LOOSE)
+
+
 # ---------------------------------------------------------------- inside the bot
 
 
@@ -120,6 +182,7 @@ async def test_the_run_is_asked_for_every_value_and_the_site_gets_them(tmp_path)
         prompt = llm.invoke.await_args.args[0]
         assert prompt.rstrip().endswith("\n".join(f"{name}: XX%" for name in names))
         assert "one of the 5 outcomes" in prompt and "Percentile 10" not in prompt
+        assert '"Value N" means' in prompt and '"Above N"' in prompt
     assert_the_site_takes_it(report.prediction, question)
     site = MagicMock()
     await report.publish_report_to_metaculus(metaculus_client=site)
@@ -129,29 +192,53 @@ async def test_the_run_is_asked_for_every_value_and_the_site_gets_them(tmp_path)
 
 
 @pytest.mark.asyncio
-async def test_a_loose_list_goes_to_the_bots_parse_path_without_a_second_run(tmp_path) -> None:
+async def test_a_typographic_minus_is_a_minus(tmp_path) -> None:
+    question = few(3, low=-1)
+    names = [name.replace("-", "\u2212") for name in outcome_names(question)]
+    bot = bot_with(tmp_path, listed((20, 70, 10), names))
+    report = await bot.forecast_question(question)
+    assert bot.answers_read == {"pattern": 3, "parser": 0, "unreadable": 0}
+    assert np.diff(shares_of(report.prediction)) == pytest.approx([0.20, 0.70, 0.10], abs=0.02)
+
+
+@pytest.mark.asyncio
+async def test_a_loose_list_goes_to_the_parser_model_without_a_second_run(tmp_path) -> None:
     question = few(3)
     bot = bot_with(tmp_path, "| 0 | 70% |\n| 1 | 29% |\n| 2 | 1% |")
-    names = outcome_names(question)
-    parsed = RawOptionList(
-        predicted_options=[RawOption(option_name=n, probability=p) for n, p in zip(names, (0.7, 0.29, 0.01))]
-    )
-    with patch("nebula_forecaster.bot.structure_output", AsyncMock(return_value=parsed)):
+    with parser_model(return_value=parsed(outcome_names(question), (0.7, 0.29, 0.01))) as parser:
         report = await bot.forecast_question(question)
+    assert parser.await_args.kwargs["model"] is bot._parser_llm
+    assert str(outcome_names(question)) in parser.await_args.kwargs["additional_instructions"]
     assert bot.answers_read == {"pattern": 0, "parser": 3, "unreadable": 0}
     assert all(llm.invoke.await_count == 1 for llm in bot._slot_llms.values())
     assert np.diff(shares_of(report.prediction)) == pytest.approx([0.70, 0.29, 0.01], abs=0.02)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("text", ["I cannot say.", "Value 0: 5%\nValue 1: 5%\nValue 2: 5%"])
-async def test_a_list_nobody_can_read_makes_no_forecast(tmp_path, text) -> None:
+async def test_a_run_with_unclear_names_leaves_the_forecast_to_the_others(tmp_path) -> None:
+    question = few(3, low=6, open_low=True, open_high=True)
+    bot = bot_with(tmp_path, listed((1, 20, 60, 15, 4), outcome_names(question)))
+    next(iter(bot._slot_llms.values())).invoke = AsyncMock(return_value="6: 95%, 7: 5%")
+    with parser_model(return_value=parsed(["6", "7"], (95, 5))):
+        report = await bot.forecast_question(question)
+    assert bot.answers_read == {"pattern": 2, "parser": 0, "unreadable": 1}
+    assert shares_of(report.prediction) == pytest.approx([0.01, 0.21, 0.81, 0.96], abs=0.02)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text, parser",
+    [
+        ("I cannot say.", {"side_effect": RuntimeError("down")}),
+        ("I cannot say.", {"return_value": parsed(outcome_names(few(3)), (33.4, 33.3, 33.3))}),
+        ("Value 0: 5%\nValue 1: 5%\nValue 2: 5%", {"return_value": parsed(outcome_names(few(3)), (5, 5, 5))}),
+    ],
+)
+async def test_a_list_nobody_can_read_makes_no_forecast(tmp_path, text, parser) -> None:
     bot = bot_with(tmp_path, text)
-    bot._reformat_llm = MagicMock(invoke=AsyncMock(return_value=""))
-    with patch("nebula_forecaster.bot.structure_output", AsyncMock(side_effect=RuntimeError("down"))):
-        with pytest.raises(Exception):  # noqa: B017 - the bot's own error for "no run gave a forecast"
-            await bot.forecast_question(few(3))
-    assert bot.answers_read["pattern"] == 0 and bot.answers_read["unreadable"] >= 1
+    with parser_model(**parser), pytest.raises(Exception):  # noqa: B017 - the bot's own error
+        await bot.forecast_question(few(3))
+    assert bot.answers_read == {"pattern": 0, "parser": 0, "unreadable": 3}
 
 
 @pytest.mark.asyncio

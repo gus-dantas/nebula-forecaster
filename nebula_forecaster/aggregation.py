@@ -38,17 +38,28 @@ class RawOptionList(BaseModel):
     predicted_options: list[RawOption]
 
 
-def _option_shares(raw_list: RawOptionList | PredictedOptionList) -> list[float]:
-    """The parsed probabilities as shares of 1. One value above 1 means the whole list is in percent:
-    in 96, 3, 1 the last one is 1%, not 100%."""
-    values = [float(item.probability) for item in raw_list.predicted_options]
-    scale = 100.0 if any(v > 1.0 for v in values) else 1.0
-    return [max(0.0, min(1.0, v / scale)) for v in values]
+def _shares(values: Sequence[float], percent_signs: Sequence[bool] | None = None) -> list[float]:
+    """The numbers of one list of probabilities as shares of 1.
+
+    A list may mix the notations (0.5, 0.3, 20), and a bare 1 can be 1% or 100% (96, 3, 1). So the
+    list is read twice, each number by itself and all of it in percent, and the reading that adds
+    up closest to 1 counts.
+    """
+    signs = percent_signs or [False] * len(values)
+    by_itself = [v / 100.0 if sign or v > 1.0 else v for v, sign in zip(values, signs, strict=True)]
+    in_percent = [v / 100.0 for v in values]
+    readings = [[max(0.0, min(1.0, v)) for v in reading] for reading in (by_itself, in_percent)]
+    return min(readings, key=lambda shares: abs(sum(shares) - 1.0))
+
+
+def option_shares(raw_list: RawOptionList | PredictedOptionList) -> list[float]:
+    """The parsed probabilities of a list as shares of 1 (e.g. 35 -> 0.35)."""
+    return _shares([float(item.probability) for item in raw_list.predicted_options])
 
 
 def raw_option_sum(raw_list: RawOptionList | PredictedOptionList) -> float:
     """Sum of parsed probabilities after converting percent-style values (e.g. 35 -> 0.35)."""
-    return sum(_option_shares(raw_list))
+    return sum(option_shares(raw_list))
 
 
 def _logit(p: float) -> float:
@@ -133,7 +144,7 @@ def canonicalize_option_list(
     unmatched_mass = 0.0
     matched_any = False
 
-    for item, p in zip(raw_list.predicted_options, _option_shares(raw_list)):
+    for item, p in zip(raw_list.predicted_options, option_shares(raw_list)):
         name = item.option_name.strip()
         target: str | None = None
         if name in mapped:
@@ -369,24 +380,29 @@ def aggregate_numeric_cdfs(
     return NumericDistribution.from_question(percentile_objs, question, standardize_cdf=True)
 
 
+_PROBABILITY = re.compile(r"probability[\s*_]*[:=][\s*_~<>]*(\d+(?:\.\d+)?)\s*(%?)", flags=re.IGNORECASE)
+_ONLY_A_PERCENTAGE = re.compile(r"[\s*_`>#~-]*(\d+(?:\.\d+)?)\s*(%)[\s*_`.]*")
+
+
 def fallback_parse_binary(text: str) -> float | None:
-    """Deterministic regex fallback if the structured-output parser LLM fails."""
-    matches = re.findall(
-        r"(?:final\s+)?probability\s*[:=]\s*\*?\*?(\d+(?:\.\d+)?)\s*(%?)",
-        text,
-        flags=re.IGNORECASE,
-    )
+    """Deterministic regex fallback if the structured-output parser LLM fails.
+
+    Reads the last "Probability: 7%", or a last line that holds nothing but a percentage. Any other
+    figure belongs to the reasoning, so the result is None and the caller asks for the answer again.
+    """
+    matches = _PROBABILITY.findall(text)
     if not matches:
-        matches = re.findall(r"(\d+(?:\.\d+)?)\s*(%)", text)
+        last_line = text.strip().rpartition("\n")[2]
+        matches = [m.groups() for m in [_ONLY_A_PERCENTAGE.fullmatch(last_line)] if m]
     if not matches:
         return None
     number, percent = matches[-1]
     val = float(number)
+    if val == 1.0 and not percent:
+        return None  # 1% or 100%
     if percent or val > 1.0:  # "1%" is 0.01, "0.3" is 0.3
         val /= 100.0
-    if 0.0 <= val <= 1.0:
-        return max(0.01, min(0.99, val))
-    return None
+    return max(0.01, min(0.99, val)) if val <= 1.0 else None
 
 
 _PCT_LABEL = (
@@ -485,7 +501,7 @@ def fallback_parse_multiple_choice(
     text: str, canonical_options: Sequence[str]
 ) -> PredictedOptionList | None:
     """Deterministic regex fallback for multiple-choice probability blocks."""
-    extracted: list[RawOption] = []
+    found: list[tuple[str, float, bool]] = []
     for opt in canonical_options:
         escaped = re.escape(opt)
         m = re.findall(
@@ -495,11 +511,14 @@ def fallback_parse_multiple_choice(
         )
         if m:
             number, percent = m[-1]
-            val = float(number) / 100.0 if percent else float(number)
-            extracted.append(RawOption(option_name=opt, probability=val))
-    if len(extracted) < max(2, len(canonical_options) // 2):
+            found.append((opt, float(number), bool(percent)))
+    if len(found) < max(2, len(canonical_options) // 2):
         return None
-    raw = RawOptionList(predicted_options=extracted)
-    if not 0.5 <= raw_option_sum(raw) <= 1.5:
+    names, numbers, percent_signs = zip(*found, strict=True)
+    shares = _shares(numbers, percent_signs)
+    if not 0.5 <= sum(shares) <= 1.5:
         return None
+    raw = RawOptionList(
+        predicted_options=[RawOption(option_name=n, probability=s) for n, s in zip(names, shares, strict=True)]
+    )
     return canonicalize_option_list(raw, canonical_options)

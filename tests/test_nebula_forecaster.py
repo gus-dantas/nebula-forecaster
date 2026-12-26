@@ -209,7 +209,9 @@ def test_fallback_parsers() -> None:
 def test_one_percent_is_never_read_as_one_hundred() -> None:
     assert fallback_parse_binary("Probability: 1%") == pytest.approx(0.01)
     assert fallback_parse_binary("Probability: 0.8%") == pytest.approx(0.01)  # the lowest it gives
-    assert fallback_parse_binary("I would say about 1 %.") == pytest.approx(0.01)
+    assert fallback_parse_binary("**Probability:** 1 %") == pytest.approx(0.01)
+    assert fallback_parse_binary("Probability: <1%") == pytest.approx(0.01)
+    assert fallback_parse_binary("Probability: 1") is None  # 1% or 100%
     assert fallback_parse_binary("Probability: 0.35") == pytest.approx(0.35)
     assert fallback_parse_binary("Probability: 35") == pytest.approx(0.35)
 
@@ -231,6 +233,55 @@ def test_one_percent_is_never_read_as_one_hundred() -> None:
     assert raw_option_sum(raw) == pytest.approx(1.0)
     listed = canonicalize_option_list(raw, names)
     assert [o.probability for o in listed.predicted_options] == pytest.approx(fair)
+
+
+def test_a_figure_of_the_reasoning_is_never_the_answer() -> None:
+    assert fallback_parse_binary("Inflation came in at 0.3% m/m. No clear answer.") is None
+    assert fallback_parse_binary("This happens 2% of the time.\nSo I lean low.") is None
+    assert fallback_parse_binary("Growth was 40%.") is None
+    assert fallback_parse_binary("") is None
+    assert fallback_parse_binary("The base rate is 40%.\n\n**7%**\n") == pytest.approx(0.07)
+    assert fallback_parse_binary("Probability: 93%\nThe other 7% is tail risk.") == pytest.approx(0.93)
+
+
+@pytest.mark.parametrize(
+    ("numbers", "want"),
+    [
+        ("55 40% 5%", [0.55, 0.40, 0.05]),
+        ("55% 40% 5", [0.55, 0.40, 0.05]),
+        ("96% 3% 1", [0.96, 0.03, 0.01]),
+        ("96 3 1", [0.96, 0.03, 0.01]),
+        ("98 1 1", [0.98, 0.01, 0.01]),
+        ("97% 3", [0.97, 0.03]),
+        ("1 99", [0.01, 0.99]),
+        ("40% 30% 20% 10", [0.4, 0.3, 0.2, 0.1]),
+        ("0.5 0.3 20", [0.5, 0.3, 0.2]),
+        ("0.5 30% 0.2", [0.5, 0.3, 0.2]),
+        ("0.6 0.3 0.1", [0.6, 0.3, 0.1]),
+        ("1 0", [0.995, 0.005]),
+        ("40% 23% 15% 5%", [0.40 / 0.83, 0.23 / 0.83, 0.15 / 0.83, 0.05 / 0.83]),
+        ("90% 90% 90%", None),
+        ("0.9 0.9 0.9", None),
+        ("1 1", None),
+        ("0.5% 0.3% 20", None),
+    ],
+)
+def test_a_list_of_shares_may_mix_the_notations(numbers: str, want: list[float] | None) -> None:
+    values, names = numbers.split(), [f"Option {letter}" for letter in "ABCD"][: len(numbers.split())]
+    read = fallback_parse_multiple_choice("\n".join(map("{}: {}".format, names, values)), names)
+    if want is None:
+        assert read is None
+    else:
+        assert read is not None
+        assert [o.probability for o in read.predicted_options] == pytest.approx(want, abs=2e-4)
+    if "%" not in numbers:  # the parser model gives numbers only
+        raw = RawOptionList(
+            predicted_options=[RawOption(option_name=n, probability=float(v)) for n, v in zip(names, values)]
+        )
+        assert (0.5 <= raw_option_sum(raw) <= 1.5) == (want is not None)
+        if want is not None:
+            listed = canonicalize_option_list(raw, names)
+            assert [o.probability for o in listed.predicted_options] == pytest.approx(want, abs=2e-4)
 
 
 def test_research_helpers_and_quant_anchor() -> None:

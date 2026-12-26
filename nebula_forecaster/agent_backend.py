@@ -63,12 +63,18 @@ LIMIT_BACKOFF_HOURS = 5.0
 KILL_SWITCH_ON_LIMIT = True  # False for the live agent: it waits LIMIT_BACKOFF_HOURS instead
 MAX_FAILS_IN_ROW = 0  # 0 = no stop; the live agent gives up for this process after 3
 
-# The live agent (`use_live_limits`). The list-price caps are only a net under the share guard.
+# The live agent (`use_live_limits`). The list-price caps are only a net under the share guard:
+# a run costs about US$1.04 at list price and a MiniBench round brings up to 37 questions a day
+# with Fall, so a day of real work is about US$115 (measured in December 2026).
 LIVE_ENV = "NEBULA_AGENT_LIVE"
 LIVE_STATE_DIR = "runs/agent-live"
-LIVE_DAY_CAP_USD = 90.0
-LIVE_TOTAL_CAP_USD = 500.0
+LIVE_DAY_CAP_USD = 200.0
+LIVE_TOTAL_CAP_USD = 1500.0
 LIVE_MAX_FAILS_IN_ROW = 3
+# From this share of a week on, the live agent makes one run a question instead of all of them
+# (the owner's rule: one run when it weighs on the weekly limit). The 20 points left before
+# MAX_UTILIZATION then hold 95 questions or more (0.10 to 0.20 points a US$, December 2026).
+LIGHT_UTILIZATION = 0.50
 
 METER_SLOT = "meter"  # rows of the usage log that hold a reading of the usage page, not a run
 METER_VALID_HOURS = 24.0
@@ -230,6 +236,19 @@ def blocked_reason(rows: list[dict], now: datetime, disabled: Path | None = None
                 f"usage share: the {window} window is at {used:.0%} "
                 f"(stop line {MAX_UTILIZATION:.0%})"
             )
+    return None
+
+
+def light_reason(rows: list[dict]) -> str | None:
+    """Why the next questions get one run each, or None for all runs. Reads the newest usage page."""
+    for row in reversed(rows):
+        if row.get("slot") != METER_SLOT or row.get("error"):
+            continue
+        for window, share in _dict(row.get("utilization")).items():
+            used = _number(share)
+            if used is not None and used >= LIGHT_UTILIZATION:
+                return f"the {window} window is at {used:.0%} (one run from {LIGHT_UTILIZATION:.0%} on)"
+        return None
     return None
 
 

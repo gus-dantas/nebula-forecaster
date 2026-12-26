@@ -160,10 +160,12 @@ def said(text: str, error: bool = False, status: str = "allowed", share: float =
     return "\n".join(json.dumps(r) for r in rows), None
 
 
-def page(fable: int = 0, error: bool = False):
+def page(fable: int = 0, error: bool = False, week: int = 12):
+    text = PAGE.format(fable=fable).replace("(all models): 12%", f"(all models): {week}%")
+
     async def run(command, timeout):
         assert command[1:3] == ["-p", "/usage"]
-        return json.dumps({"type": "result", "is_error": error, "result": PAGE.format(fable=fable)}), None
+        return json.dumps({"type": "result", "is_error": error, "result": text}), None
 
     async def read() -> dict:
         return await ab.read_meter(runner=run)
@@ -630,6 +632,47 @@ async def test_a_long_batch_reads_the_usage_page_again_and_stops_at_the_line(tmp
     by_micro = sorted(post for name, post in site.posted if name == "micro")
     assert by_agent == list(range(1, 2 * size + 1)) and by_micro == list(range(2 * size + 1, 4 * size))
     assert len(reads) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("fable", "week", "runs"), [(49, 49, 3), (50, 12, 1), (69, 12, 1), (10, 55, 1)])
+async def test_from_half_of_a_week_on_the_agent_makes_one_run(tmp_path, site, fable, week, runs) -> None:
+    bot, reserve = agent(tmp_path, site, said("x\nProbability: 30%")), micro(tmp_path, site)
+    await forecast_live([question(1)], bot, reserve, meter=page(fable, week=week))
+    assert len(bot.tool_calls) == runs and site.posted == [("agent", 1)]
+
+
+@pytest.mark.asyncio
+async def test_with_one_run_a_question_the_other_runs_stand_in_before_micro(tmp_path, site) -> None:
+    def answers(call: int):
+        return said("broken", error=True) if call == 1 else said("x\nProbability: 30%")
+
+    bot, reserve = agent(tmp_path, site, answers), micro(tmp_path, site)
+    await forecast_live([question(1)], bot, reserve, meter=page(60))
+    assert len(bot.tool_calls) == 2 and site.posted == [("agent", 1)]
+    (row,) = af.read_rows(tmp_path / "captures.jsonl")
+    assert [m["slot"] for m in row["succeeded_members"]] == ["agent_2"] and row["used_fallback"]
+
+
+@pytest.mark.asyncio
+async def test_a_new_week_brings_all_the_runs_back(tmp_path, site) -> None:
+    shares, size = iter([60, 3]), af.LIVE_QUESTIONS_PER_READING
+
+    async def falling() -> dict:
+        return await page(next(shares))()
+
+    bot, reserve = agent(tmp_path, site, said("x\nProbability: 30%")), micro(tmp_path, site)
+    await forecast_live([question(n) for n in range(1, size + 2)], bot, reserve, meter=falling)
+    assert len(bot.tool_calls) == size + AGENT_RUNS
+    assert {name for name, _ in site.posted} == {"agent"} and len(site.posted) == size + 1
+
+
+def test_a_full_day_of_a_round_stays_under_the_live_caps() -> None:
+    """37 questions of three runs at US$1.04 were counted for a MiniBench day with Fall."""
+    now = datetime.now(UTC)
+    row = {"ts": now.isoformat(), "slot": "agent_1", "list_price_usd": 1.04}
+    assert ab.blocked_reason([row] * (37 * AGENT_RUNS), now) is None
+    assert "today" in (ab.blocked_reason([row] * 200, now) or "")
 
 
 # ---------------------------------------------------------------- the tool itself

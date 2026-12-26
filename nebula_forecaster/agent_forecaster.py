@@ -194,6 +194,7 @@ class AgentForecaster(NebulaForecaster):
             raise ValueError("AgentForecaster is a shadow unless it is built with live=True.")
         super().__init__(config, **kwargs)
         self.live = live
+        self._all_runs = config.ensemble
         make = llm_factory or (
             lambda slot: ClaudeCliLlm(
                 slot.name,
@@ -206,6 +207,15 @@ class AgentForecaster(NebulaForecaster):
         # How each run's answer was read: by exact pattern, by the bot's parse path, or not at all.
         self.answers_read: dict[str, int] = {"pattern": 0, "parser": 0, "unreadable": 0}
         self.question_seconds: dict[int, float] = {}
+
+    def use_runs(self, count: int | None) -> None:
+        """From the next question on `count` runs each; None for all of them.
+
+        The runs left out stand in one at a time, only when none of the first gave a forecast.
+        """
+        first = self._all_runs if count is None else self._all_runs[: max(1, count)]
+        self.bot_config = replace(self.bot_config, ensemble=first)
+        self._fallback_slots = self._all_runs[len(first) :]
 
     async def _run_individual_question(self, question: MetaculusQuestion) -> Any:
         started = time.monotonic()
@@ -483,6 +493,10 @@ async def forecast_live(
             logger.warning("Agent not started: %s. The %s profile takes over.", reason, reserve.bot_config.profile)
             break
         try:
+            light = agent_backend.light_reason(agent_backend.read_usage())
+            if light:
+                logger.warning("The agent makes one run a question: %s.", light)
+            bot.use_runs(1 if light else None)
             results = await bot.forecast_questions(
                 batch[start : start + LIVE_QUESTIONS_PER_READING], return_exceptions=True
             )

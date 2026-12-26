@@ -87,12 +87,17 @@ NO_BRIEF = (
     "search the web, open the resolution source page, search for consensus forecasts or leading "
     "indicators, and look up a historical series for the base rate. Do not answer after only one search."
 )
-# What the published comment says in the place of a research report.
+# What the published comment says in the place of a research report: the note, then how the
+# forecast was made from the runs that gave an answer.
 LIVE_NOTE = (
     "No shared research report: each run below did its own web research (searches and page "
-    "fetches) before answering. The forecast combines the independent runs: their median for a "
-    "yes/no question, a weighted mix of them for the other types."
+    "fetches) before answering."
 )
+SEVERAL_RUNS_NOTE = (
+    "The forecast combines the independent runs: their median for a yes/no question, a weighted "
+    "mix of them for the other types."
+)
+ONE_RUN_NOTE = "One run gave an answer, and the forecast follows it."
 # A question this close to its end goes straight to the reserve: if an agent run failed
 # there, no time would be left for anyone else.
 LIVE_MIN_MINUTES_TO_CLOSE = 30.0
@@ -202,6 +207,7 @@ class AgentForecaster(NebulaForecaster):
         super().__init__(config, **kwargs)
         self.live = live
         self._all_runs = config.ensemble
+        self._own_fallbacks = self._fallback_slots
         make = llm_factory or (
             lambda slot: ClaudeCliLlm(
                 slot.name,
@@ -222,7 +228,7 @@ class AgentForecaster(NebulaForecaster):
         """
         first = self._all_runs if count is None else self._all_runs[: max(1, count)]
         self.bot_config = replace(self.bot_config, ensemble=first)
-        self._fallback_slots = self._all_runs[len(first) :]
+        self._fallback_slots = (*self._all_runs[len(first) :], *self._own_fallbacks)
 
     async def _run_individual_question(self, question: MetaculusQuestion) -> Any:
         started = time.monotonic()
@@ -245,7 +251,8 @@ class AgentForecaster(NebulaForecaster):
         result = await super()._research_and_make_predictions(question)
         if self.live:
             # NO_BRIEF is an instruction to the model; readers of the comment get the note.
-            result.research_report = LIVE_NOTE
+            how = SEVERAL_RUNS_NOTE if len(result.predictions) > 1 else ONE_RUN_NOTE
+            result.research_report = f"{LIVE_NOTE} {how}"
         return result
 
     def _active_forecaster_llm(self) -> tuple[str, Any]:
@@ -531,7 +538,7 @@ async def forecast_live(
             logger.warning("Agent not started: %s. The %s profile takes over.", reason, reserve.bot_config.profile)
             break
         try:
-            light = agent_backend.light_reason(agent_backend.read_usage())
+            light = agent_backend.light_reason(agent_backend.read_usage(), datetime.now(UTC))
             if light:
                 logger.warning("The agent makes one run a question: %s.", light)
             bot.use_runs(1 if light else None)

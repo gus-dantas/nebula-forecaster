@@ -83,6 +83,7 @@ class Metaculus:
 
     def __init__(self) -> None:
         self.posted: list[tuple[str, int]] = []
+        self.texts: list[str] = []
 
     def seen(self, post: int) -> bool:
         return any(p == post for _, p in self.posted)
@@ -105,6 +106,7 @@ def site():
     async def publish(report, *_: object, **__: object) -> None:
         name = "agent" if af.LIVE_NOTE in report.explanation else "micro"
         holder.posted.append((name, report.question.id_of_post))
+        holder.texts.append(report.explanation)
 
     with patch("forecasting_tools.BinaryReport.publish_report_to_metaculus", publish):
         yield holder
@@ -160,8 +162,10 @@ def said(text: str, error: bool = False, status: str = "allowed", share: float =
     return "\n".join(json.dumps(r) for r in rows), None
 
 
-def page(fable: int = 0, error: bool = False, week: int = 12):
+def page(fable: int = 0, error: bool = False, week: int = 12, session: int | None = None):
     text = PAGE.format(fable=fable).replace("(all models): 12%", f"(all models): {week}%")
+    if session is not None:
+        text = text.replace("Current week (all", f"Current session: {session}% used\nCurrent week (all")
 
     async def run(command, timeout):
         assert command[1:3] == ["-p", "/usage"]
@@ -643,6 +647,51 @@ async def test_from_half_of_a_week_on_the_agent_makes_one_run(tmp_path, site, fa
 
 
 @pytest.mark.asyncio
+async def test_a_session_of_a_few_hours_does_not_take_runs_away(tmp_path, site) -> None:
+    bot, reserve = agent(tmp_path, site, said("x\nProbability: 30%")), micro(tmp_path, site)
+    await forecast_live([question(1)], bot, reserve, meter=page(7, session=65))
+    (reading,) = [r for r in ab.read_usage() if r["slot"] == ab.METER_SLOT]
+    assert len(reading["utilization"]) == 3 and len(bot.tool_calls) == AGENT_RUNS
+
+
+def test_only_a_reading_of_the_last_day_takes_runs_away() -> None:
+    now = datetime.now(UTC)
+
+    def read(hours: float, share: float, **more) -> dict:
+        week = {"Current week (all models)": share}
+        return {"ts": (now - timedelta(hours=hours)).isoformat(), "slot": "meter", "utilization": week, **more}
+
+    assert "60%" in (ab.light_reason([read(1, 0.6)], now) or "")
+    assert ab.light_reason([read(25, 0.6)], now) is None
+    assert ab.light_reason([read(2, 0.6), read(1, 0.03)], now) is None  # the newest one counts
+    assert ab.light_reason([read(2, 0.6), read(1, 0.03, error="not shown")], now)
+    assert ab.light_reason([], now) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("fable", "broken", "runs"), [(0, 0, 3), (0, 1, 2), (0, 2, 1), (60, 0, 1), (60, 1, 1)])
+async def test_the_comment_says_if_one_run_or_several_made_the_forecast(
+    tmp_path, site, fable: int, broken: int, runs: int
+) -> None:
+    def answers(call: int):
+        return said("broken", error=True) if call <= broken else said("x\nProbability: 30%")
+
+    bot, reserve = agent(tmp_path, site, answers), micro(tmp_path, site)
+    await forecast_live([question(1)], bot, reserve, meter=page(fable))
+    (row,), (text,) = af.read_rows(tmp_path / "captures.jsonl"), site.texts
+    assert len(row["succeeded_members"]) == runs and af.LIVE_NOTE in text
+    assert (af.SEVERAL_RUNS_NOTE in text, af.ONE_RUN_NOTE in text) == (runs > 1, runs == 1)
+
+
+def test_the_runs_left_out_stand_before_a_profiles_own_reserve_models() -> None:
+    config = af.replace(build_config("agent", min_balance_usd=0.0), fallback_forecaster_models=("a/b",))
+    bot = AgentForecaster(config, live=True)
+    for count, waiting in ((None, []), (1, ["agent_2", "agent_3"]), (None, [])):
+        bot.use_runs(count)
+        assert [slot.name for slot in bot._fallback_slots] == [*waiting, "fallback_0"]
+
+
+@pytest.mark.asyncio
 async def test_with_one_run_a_question_the_other_runs_stand_in_before_micro(tmp_path, site) -> None:
     def answers(call: int):
         return said("broken", error=True) if call == 1 else said("x\nProbability: 30%")
@@ -668,7 +717,7 @@ async def test_a_new_week_brings_all_the_runs_back(tmp_path, site) -> None:
 
 
 def test_a_full_day_of_a_round_stays_under_the_live_caps() -> None:
-    """37 questions of three runs at US$1.04 were counted for a MiniBench day with Fall."""
+    """About 34 questions of three runs at US$1.04 were counted for a MiniBench day with Fall."""
     now = datetime.now(UTC)
     row = {"ts": now.isoformat(), "slot": "agent_1", "list_price_usd": 1.04}
     assert ab.blocked_reason([row] * (37 * AGENT_RUNS), now) is None

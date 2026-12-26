@@ -4,7 +4,7 @@ Open-source, fully autonomous AI forecasting bot built for the [Metaculus Future
 
 ## Architecture Highlights
 
-- **Live design (`agent` profile, `tournaments.toml`):** three independent runs of an agent that does its own web research, on one local machine, with the cheap `micro` ensemble as reserve (section "The agent" below).
+- **Live design (`agent` profile, `tournaments.toml`):** three independent runs of an agent that does its own web research (one run when the weekly usage limit gets close), on one local machine, with the cheap `micro` ensemble as reserve (section "The agent" below).
 - **Decorrelated 5-member, 4-lab ensemble (`standard` profile, not in use since 24 Dec 2026):** `gpt-6.2-sol` at high reasoning effort (weight 1.3), `gpt-6.1-terra`, `claude-sonnet-5.5`, `gemini-4-hydrogen` and `x-ai/grok-4.3`, all via OpenRouter. Measured cost about US$0.16 per question. Other profiles: `eco` (3 members, about US$0.09), `balanced`, `frontier` and `micro` (the default: 3 cheap members, one search route, about US$0.02; measured on few questions). `tournaments.toml` says which tournaments the bot plays and may give one tournament its own profile and a cap on the number of questions.
 - **Coverage first:** one surviving member is enough to post (`required_successful_predictions=0`). If every member fails, cheap fallback forecasters (`claude-haiku-5.5`, then `deepseek-v4-pro`) answer instead of skipping. A research failure never blocks the forecast.
 - **Fault-isolated, two-route research:**
@@ -77,6 +77,7 @@ The cloud workflow is `.github/workflows/forecast.yml`. It needs the repository 
 
 A rule in `tournaments.toml` with `profile = "agent"` gives a tournament to three independent runs of the official `claude` command-line tool, signed in on the owner's own machine with the owner's own subscription. Each run does its own web research (search and page reads only, resolution source first) and never sees a shared briefing; binary answers are combined by the median, numeric and multiple-choice answers by the usual mix.
 
+- **One run instead of three:** from the moment either weekly window of the usage page is half used, each question gets one run; the other two stand in one at a time, only when no run before them gave a forecast. The published comment says whether one run or several are behind the forecast.
 - **Where it runs:** only on a local machine that sets `NEBULA_AGENT_LIVE=1`. The cloud workflow has no sign-in for the tool and refuses to use it: there the same rule means the `micro` profile.
 - **Reserve:** a question the agent cannot answer (error, usage limit, usage page not readable, too little time left) goes to `micro` in the same run while it is under 60 minutes old; after that the cloud runner takes it with `micro`. What the agent did publish never goes to the reserve, so a question gets one forecast.
 - **Fall 2026 since 25 Dec 2026:** the cloud is switched off there (`mode = "off"` in GitHub's copy of `tournaments.toml`; the local machine's copy says `"on"`), so the cloud never takes a Fall question with `micro`. MiniBench is unchanged.
